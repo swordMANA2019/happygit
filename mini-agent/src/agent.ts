@@ -8,7 +8,7 @@ import { readFile, writeFile, editFile, deleteFile, listFiles } from "./tools/fs
 import { searchCode } from "./tools/search.js";
 import { JobManager, runCommandJob, jobOutput, stopJob, listJobs } from "./tools/jobs.js";
 import { readDocument, loadImage } from "./tools/docs.js";
-import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./tools/util.js";
+import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./context_manager.js";
 import { discoverSkills, loadSkillText } from "./skills.js";
 import { isMcpToolName, type McpManager } from "./mcp.js";
 import type { ToolCtx, ApproveFn } from "./tools/context.js";
@@ -177,7 +177,7 @@ async function dispatch(name: string, args: any, ctx: ToolCtx): Promise<string> 
       }
       case "save_notes":  return saveNotes(ctx.state, args);
       case "list_files":  return await listFiles(ctx, args.path ?? ".", args.depth ?? 3);
-      case "search_code": return await searchCode(ctx.root, args.query, args.max_results ?? 40);
+      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path);
       case "read_document": return await readDocument(ctx, args.path, args.start_page, args.end_page);
       case "view_image":  return await loadImage(ctx, args.path);
       case "ppt_read": case "ppt_edit": case "ppt_lint": case "ppt_look":

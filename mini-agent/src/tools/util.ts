@@ -1,8 +1,7 @@
-import {CONTEXT_CHAR_BUDGET, EARLY_FOLD_RATIO} from "../config.js"
-import {msgSize} from "../util.js"
 import type { ToolCtx } from "./context.js";
 import type { Msg } from "../util.js";
 
+export const OMITTED_TAG_PREFIX = "<omitted ";
 // ============================================================================
 // 1. STATE TYPES & HELPERS (Attach `fileMemories` to your ToolCtx or session)
 // ============================================================================
@@ -17,16 +16,161 @@ export interface FileMemory {
   outline: Map<number, string>; // lineNum -> structural signature
 }
 
-export interface FoldStateTracker {
-  fileMemories: Map<string, FileMemory>;
-  // Stores tool_call_ids holding the primary unified Context Receipt for a file
-  receiptCallIds: Set<string>;
-  // Stores tool_call_ids already collapsed into a 1-line pointer or generic fold
-  collapsedCallIds: Set<string>;
+export interface CallMeta {
+  name: string;
+  filePath?: string;
+  searchKey ?: string;
 }
 
-const MIN_SAVINGS = 800; // Minimum net character savings required to fold into a receipt
-const MAX_RECEIPT_OUTLINE_LINES = 25; // Cap outline entries so huge files don't create huge receipts
+export interface SavedSearchEntry {
+  collector: SearchHitCollector;
+  query: string;
+  subPath?: string;
+}
+
+export interface FoldStateTracker {
+  fileMemories: Map<string, FileMemory>;
+  receiptCallIds: Set<string>; // Stores tool_call_ids holding the primary unified Context Receipt for a file
+  collapsedCallIds: Set<string>; // Stores tool_call_ids already collapsed into a 1-line pointer or generic fold
+  callMeta: Map<string, CallMeta>; // Cached once per tool_call_id
+  searchCollectors: Map<string, SavedSearchEntry>; // Structured hits per search query+scope
+}
+
+interface ContentHit {
+  relPath: string;
+  lineIdx: number; // 0-based
+  lines: string[];
+}
+
+export class SearchHitCollector {
+  private fileMatches: string[] = [];
+  private contentHits: ContentHit[] = [];
+
+  constructor(private readonly maxResults: number) {}
+
+  get isFull(): boolean {
+    return this.fileMatches.length + this.contentHits.length >= this.maxResults;
+  }
+
+  get hasHits(): boolean {
+    return this.fileMatches.length > 0 || this.contentHits.length > 0;
+  }
+
+  addFileMatch(relPath: string): void {
+    if (!this.isFull) {
+      this.fileMatches.push(`${relPath}: (文件名匹配)`);
+    }
+  }
+
+  addContentHit(relPath: string, lineIdx: number, lines: string[]): void {
+    if (!this.isFull) {
+      this.contentHits.push({ relPath, lineIdx, lines });
+    }
+  }
+
+  /** Dynamically chooses ±3, ±1, or 0 context lines based on hit density and groups by file */
+  format(query: string, skipped: number, requestedContext?: number): string {
+    const notes: string[] = [];
+    if (this.isFull) {
+      notes.push(`（结果已达上限 ${this.maxResults} 条，可能还有更多匹配；可传入更精确的关键词或指定 sub_path）`);
+    }
+    if (skipped > 0) {
+      notes.push(`（另有 ${skipped} 个文件/目录因过大或无法读取被跳过）`);
+    }
+    const tail = notes.length ? `\n${notes.join("\n")}` : "";
+
+    if (!this.hasHits) {
+      return `未找到匹配：${query}${tail}`;
+    }
+
+    const adaptiveCtx =
+      this.contentHits.length <= 5 ? 3 :
+      this.contentHits.length <= 12 ? 1 : 0;
+
+    const ctxLines =
+      requestedContext !== undefined
+        ? Math.min(Math.max(0, requestedContext), this.contentHits.length > 10 ? 2 : 10)
+        : adaptiveCtx;
+
+    const out: string[] = [...this.fileMatches];
+    const byFile = new Map<string, ContentHit[]>();
+
+    for (const h of this.contentHits) {
+      const list = byFile.get(h.relPath) ?? [];
+      list.push(h);
+      byFile.set(h.relPath, list);
+    }
+
+    for (const [relPath, hits] of byFile.entries()) {
+      if (ctxLines === 0) {
+        out.push(`📄 ${relPath} (${hits.length} 处匹配):`);
+        for (const h of hits) {
+          out.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 160)}`);
+        }
+        continue;
+      }
+
+      // Merge overlapping [start, end] context windows
+      const fileLen = hits[0].lines.length;
+      const hitSet = new Set(hits.map((h) => h.lineIdx));
+      const windows: Array<[number, number]> = [];
+
+      for (const h of hits) {
+        const s = Math.max(0, h.lineIdx - ctxLines);
+        const e = Math.min(fileLen - 1, h.lineIdx + ctxLines);
+        const last = windows[windows.length - 1];
+        if (last && s <= last[1] + 1) {
+          last[1] = Math.max(last[1], e);
+        } else {
+          windows.push([s, e]);
+        }
+      }
+
+      out.push(`📄 ${relPath}:`);
+      for (const [s, e] of windows) {
+        for (let i = s; i <= e; i++) {
+          const marker = hitSet.has(i) ? ">" : " ";
+          out.push(`${marker} ${i + 1}: ${hits[0].lines[i].slice(0, 180)}`);
+        }
+        if (windows.length > 1) out.push("  ---");
+      }
+    }
+
+    if (ctxLines === 0 && this.contentHits.length > 0) {
+      out.push(`（匹配较多，已省略上下文行；请针对目标文件调用 read_file 查看前后代码，或传入 sub_path 缩小范围）`);
+    }
+
+    return out.join("\n") + tail;
+  }
+
+  /** Builds the strict, context-stripped folded summary directly from structured hits (zero string parsing) */
+  formatFolded(query: string, subPath?: string, maxLines = 15): string {
+    const scope = subPath ?? "整个工作区";
+    const header = `[已折叠搜索记录 | query="${query}" in ${scope} | 上下文行已省略，保留命中索引；请勿重复相同搜索]`;
+
+    if (!this.hasHits) return header;
+
+    const compactRows: string[] = [...this.fileMatches];
+    const byFile = new Map<string, ContentHit[]>();
+
+    for (const h of this.contentHits) {
+      const list = byFile.get(h.relPath) ?? [];
+      list.push(h);
+      byFile.set(h.relPath, list);
+    }
+
+    for (const [relPath, hits] of byFile.entries()) {
+      compactRows.push(`📄 ${relPath} (${hits.length} 处匹配):`);
+      for (const h of hits) {
+        compactRows.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 120)}`);
+      }
+    }
+
+    const kept = compactRows.slice(0, maxLines);
+    const more = compactRows.length > maxLines ? `\n  …（其余 ${compactRows.length - maxLines} 条命中已省略）` : "";
+    return `${header}\n${kept.join("\n")}${more}`;
+  }
+}
 
 const trackerFallback = new WeakMap<object, FoldStateTracker>();
 
@@ -39,13 +183,15 @@ export function getFoldTracker(ctx: ToolCtx): FoldStateTracker {
       fileMemories: new Map(),
       receiptCallIds: new Set(),
       collapsedCallIds: new Set(),
+      callMeta: new Map(),
+      searchCollectors: new Map(),
     };
     trackerFallback.set(ctx, tracker);
   }
   return tracker;
 }
 
-export function mergeRanges(ranges: LineRange[]): LineRange[] {
+function mergeRanges(ranges: LineRange[]): LineRange[] {
   if (ranges.length === 0) return [];
   const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
   const merged: LineRange[] = [[...sorted[0]]];
@@ -62,7 +208,7 @@ export function mergeRanges(ranges: LineRange[]): LineRange[] {
 }
 
 /** Deterministic, zero-token structural extractor for code, HTML, CSS, logs, JSON/YAML */
-export function extractStructure(relPath: string, lines: string[], startLine: number, outline: Map<number, string>) {
+function extractStructure(relPath: string, lines: string[], startLine: number, outline: Map<number, string>) {
   const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
 
   lines.forEach((rawLine, idx) => {
@@ -149,315 +295,43 @@ export function recordFileDelete(ctx: ToolCtx, relPath: string): void {
   getFoldTracker(ctx).fileMemories.delete(relPath);
 }
 
-export function buildContextReceipt(mem: FileMemory): string {
-  const rows: string[] = [];
-  let cursor = 1;
-  let outlineCount = 0;
-  let truncatedOutline = false;
-
-  for (const [start, end] of mem.readRanges) {
-    if (start > cursor) {
-      rows.push(`  L${cursor}-L${start - 1}: [未读取 / UNREAD，共 ${start - cursor} 行]`);
-    }
-    rows.push(`  L${start}-L${end}: [已读取 / READ]`);
-
-    let foundSymbol = false;
-    for (let l = start; l <= end; l++) {
-      const sym = mem.outline.get(l);
-      if (sym) {
-        if (outlineCount < MAX_RECEIPT_OUTLINE_LINES) {
-          rows.push(`    ${sym}`);
-          outlineCount++;
-        } else {
-          truncatedOutline = true;
-        }
-        foundSymbol = true;
-      }
-    }
-    if (!foundSymbol) {
-      rows.push(`    （此区间无顶层声明/关键错误，具体细节应已存入 save_notes）`);
-    }
-    cursor = end + 1;
-  }
-
-  if (truncatedOutline) {
-    rows.push(`    …（结构索引已截断，仅展示前 ${MAX_RECEIPT_OUTLINE_LINES} 项）`);
-  }
-
-  if (cursor <= mem.totalLines) {
-    rows.push(`  L${cursor}-L${mem.totalLines}: [未读取 / UNREAD，共 ${mem.totalLines - cursor + 1} 行]`);
-  }
-
-  return [
-    `[文件上下文回执 | 路径: ${mem.relPath} | 总行数: ${mem.totalLines}]`,
-    `阅读覆盖与结构索引：`,
-    ...rows,
-    `提示：禁止重复读取 [已读取] 区间（除非文件已被修改或正在编辑该行）；如需后续内容请仅针对 [未读取] 区间调用 read_file。`,
-  ].join("\n");
+export function recordSearchCollector(
+  ctx: ToolCtx,
+  query: string,
+  subPath: string | undefined,
+  collector: SearchHitCollector
+): void {
+  const key = `${query}::${subPath ?? ""}`;
+  getFoldTracker(ctx).searchCollectors.set(key, { collector, query, subPath });
 }
 
 /** Helper to map tool_call_id -> { name, filePath } from assistant messages */
-function buildCallMetaMap(messages: Msg[]): Map<string, { name: string; filePath?: string }> {
-  const callMeta = new Map<string, { name: string; filePath?: string }>();
+/** Incrementally parses only unseen `tool_call_id`s and caches them on `tracker.callMeta` */
+export function getOrBuildCallMeta(messages: Msg[], tracker?: FoldStateTracker): Map<string, CallMeta> {
+  const callMeta = tracker?.callMeta ?? new Map<string, CallMeta>();
+
   for (const m of messages as any[]) {
     if (!Array.isArray(m.tool_calls)) continue;
     for (const tc of m.tool_calls) {
+      if (!tc.id || callMeta.has(tc.id)) continue;
+
       const name = tc.function?.name;
       if (!name) continue;
       let filePath: string | undefined;
-      if (name === "read_file" && typeof tc.function?.arguments === "string") {
+      let searchKey: string | undefined;
+
+      if (typeof tc.function?.arguments === "string") {
         try {
           const args = JSON.parse(tc.function.arguments);
-          filePath = args.path ?? args.file_path ?? args.p;
+          if (name === "read_file") {
+            filePath = args.path ?? args.file_path ?? args.p;
+          } else if (name === "search_code") {
+            searchKey = `${args.query ?? ""}::${args.sub_path ?? ""}`;
+          }
         } catch { /* ignore malformed JSON */ }
       }
-      callMeta.set(tc.id, { name, filePath });
+      callMeta.set(tc.id, { name, filePath, searchKey });
     }
   }
   return callMeta;
-}
-
-/**
- * 提前折叠：写大文件的任务里，每个 write_file 的整份内容都留在历史里、每一步都被重新发给模型——
- * 但这些文件已经在磁盘上了（需要时 read_file 即可）。历史长到预算的 EARLY_FOLD_RATIO 就开始折叠
- * 较早的 write_file/edit_file 大参数（最近 3 轮保留原样；保持 JSON 合法，路径等字段不动）。
- * 比"超预算才折叠"早得多：每步少发几万字符，就是每步少等几秒的预填充时间。
- */
-export function foldOldWrites(
-  messages: Msg[],
-  ctx?: ToolCtx, // Pass `ctx` so we can mark modified files in FileMemory
-  budget = CONTEXT_CHAR_BUDGET,
-  keepRecentTurns = 3
-): number {
-  let total = messages.reduce((s, m) => s + msgSize(m), 0);
-  if (total < budget * EARLY_FOLD_RATIO) return 0;
-
-  const tracker = ctx ? getFoldTracker(ctx) : undefined;
-  const turns = messages.map((m, i) => ((m as any).tool_calls?.length ? i : -1)).filter((i) => i >= 0);
-  const old = turns.slice(0, Math.max(turns.length - keepRecentTurns, 0));
-  let folded = 0;
-
-  for (const i of old) {
-    for (const tc of (messages[i] as any).tool_calls ?? []) {
-      const name = tc.function?.name;
-      if (name !== "write_file" && name !== "edit_file") continue;
-      const raw: string = tc.function?.arguments ?? "";
-      if (raw.length < 1200) continue;
-
-      try {
-        const a = JSON.parse(raw);
-        const filePath: string | undefined = a.path ?? a.file_path ?? a.p;
-
-        const mem = filePath && tracker ? tracker.fileMemories.get(filePath) : undefined;
-        for (const k of ["content", "old_text", "new_text"]) {
-          if (typeof a[k] === "string" && a[k].length > 500) {
-            if (name === "write_file" && k === "content" && mem) {
-              const outlineHint =
-                mem.outline.size > 0
-                  ? `\n结构索引：\n${Array.from(mem.outline.values())
-                      .slice(0, 15)
-                      .map((s) => `  ${s}`)
-                      .join("\n")}`
-                  : "";
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘（共 ${mem.totalLines} 行），无需重新 read_file${outlineHint}]`;
-            } else {
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘；仅在后续仍需修改该文件且忘记具体行号时，才分段 read_file]`;
-            }
-          }
-        }
-
-        // If this file had an older read receipt, mark its memory as stale so the LLM knows line numbers shifted
-        if (mem) {
-          mem.mtimeMs = -1; // Forces fresh outline extraction if ever read again
-        }
-
-        const next = JSON.stringify(a);
-        total -= raw.length - next.length;
-        tc.function.arguments = next;
-        folded++;
-      } catch { /* 参数不是合法 JSON：不动 */ }
-    }
-  }
-  return folded;
-}
-
-/**
- * 提前折叠：写大文件的任务里，每个 write_file 的整份内容都留在历史里、每一步都被重新发给模型——
- * 但这些文件已经在磁盘上了（需要时 read_file 即可）。历史长到预算的 EARLY_FOLD_RATIO 就开始折叠
- * 较早的 write_file/edit_file 大参数（最近 3 轮保留原样；保持 JSON 合法，路径等字段不动）。
- * 比"超预算才折叠"早得多：每步少发几万字符，就是每步少等几秒的预填充时间。
- */
-export function foldOldToolOutputs(
-  messages: Msg[],
-  ctx?: ToolCtx, // Pass `ctx` here so we can look up FileMemory!
-  budget = CONTEXT_CHAR_BUDGET,
-  keepRecent = 10,
-  minLen = 1500
-): number {
-  let total = messages.reduce((s, m) => s + msgSize(m), 0);
-  if (total < budget * EARLY_FOLD_RATIO) return 0;
-
-  const callMeta = buildCallMetaMap(messages);
-  const tracker = ctx ? getFoldTracker(ctx) : undefined;
-  const renderedReceipts = new Set<string>();
-
-  const toolIdx = messages.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
-  const old = toolIdx.slice(0, Math.max(toolIdx.length - keepRecent, 0));
-  let folded = 0;
-
-  for (const i of old) {
-    const m = messages[i] as any;
-    const id: string = m.tool_call_id;
-
-    if (typeof m.content !== "string") continue;
-
-    // 1. Strictly skip messages already collapsed into a pointer or generic fold
-    if (tracker?.collapsedCallIds.has(id)) continue;
-    const meta = callMeta.get(id);
-    const isAlreadyReceipt = tracker?.receiptCallIds.has(id) ?? false;
-
-    // 2. Special handling for `read_file` outputs using Context Receipts
-    if (meta?.name === "read_file" &&
-      meta.filePath &&
-      tracker?.fileMemories.has(meta.filePath)) {
-      const before = m.content.length;
-      // Multi-read merging: If we already rendered the unified receipt for this file
-      // in an earlier folded message, collapse subsequent reads into a tiny pointer.
-      if (renderedReceipts.has(meta.filePath)) {
-        const pointer = `[已合并至上方 ${meta.filePath} 的文件上下文回执中，请勿重复读取]`;
-        m.content = pointer;
-        tracker.receiptCallIds.delete(id);
-        tracker.collapsedCallIds.add(id);
-        folded++;
-        continue;
-      }
-
-      // First folded occurrence of this file: update it with the latest merged receipt!
-      // (Note: Even if it was already folded on an earlier turn, we refresh it here so
-      // newly read ranges get merged into this single receipt.)
-      const receipt = buildContextReceipt(tracker.fileMemories.get(meta.filePath)!);
-      if (isAlreadyReceipt || (before >= minLen && before - receipt.length >= MIN_SAVINGS)) {
-        if (m.content !== receipt) {
-          m.content = receipt;
-          total -= before - m.content.length;
-          folded++;
-        }
-        tracker.receiptCallIds.add(id);
-        renderedReceipts.add(meta.filePath);
-      }
-      continue;
-    }
-
-    // 3. Fallback for non-read_file large outputs (search_code, bash, etc.)
-    if (m.content.length < minLen) continue;
-    const before = m.content.length;
-    m.content = `[较早的工具输出已折叠，原 ${before} 字符；关键结论请查阅 save_notes, 勿盲目重复调用] ${m.content.slice(0, 400).replace(/\s+/g, " ")}…`;
-    total -= before - m.content.length;
-    folded++;
-  }
-
-  return folded;
-}
-
-/* =========================================================================
- * 上下文压缩：messages 只增不减会在长任务里撑爆窗口
- * 策略：保留 system + 任务 + 最近 N 条工具输出，较早的工具输出折叠成摘要。
- * 只改 content，不动 tool_call_id 配对，所以协议始终合法。
- * ========================================================================= */
-export function compactMessages(
-  messages: Msg[],
-  ctx?: ToolCtx, // Pass `ctx` so emergency compaction can also build receipts
-  budget = CONTEXT_CHAR_BUDGET,
-  keepRecent = 8
-): number {
-  let total = messages.reduce((s, m) => s + msgSize(m), 0);
-  if (total <= budget) return 0;
-
-  const callMeta = buildCallMetaMap(messages);
-  const tracker = ctx ? getFoldTracker(ctx) : undefined;
-  const renderedReceipts = new Set<string>();
-
-  // Pre-populate renderedReceipts with any receipts already present in the message list
-  // so we don't duplicate them during compaction
-  if (tracker) {
-    for (const m of messages as any[]) {
-      if (m.role === "tool" &&
-        typeof m.content === "string"
-        && tracker.receiptCallIds.has(m.tool_call_id)) {
-        const meta = callMeta.get(m.tool_call_id);
-        if (meta?.filePath) renderedReceipts.add(meta.filePath);
-      }
-    }
-  }
-  
-  let folded = 0;
-  const toolIdx = messages.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
-  const foldable = toolIdx.slice(0, Math.max(toolIdx.length - keepRecent, 0));
-
-  for (const i of foldable) {
-    if (total <= budget) break;
-    const m = messages[i] as any;
-    const id: string = m.tool_call_id;
-    if (typeof m.content !== "string" || !id) continue;
-
-    // => PROTECT EXISTING RECEIPTS: Do not overwrite them with "如需请重新调用工具"!
-    // 1. Protect existing receipts & already-collapsed messages
-    if (
-      tracker?.collapsedCallIds.has(id) || tracker?.receiptCallIds.has(id)
-      // m.content.startsWith("[已合并至上方") ||m.content.startsWith("[文件上下文回执") 
-    ) {
-      continue;
-    }
-
-    const meta = callMeta.get(id);
-
-    // 2. If this is an un-folded `read_file` output, convert it into a Context Receipt
-    if (meta?.name === "read_file" && meta.filePath &&  tracker?.fileMemories.has(meta.filePath)) {
-      const before = m.content.length;
-      if (renderedReceipts.has(meta.filePath)) {
-        m.content = `[已合并至上方 ${meta.filePath} 的文件上下文回执中，请勿重复读取]`;
-        tracker.collapsedCallIds.add(id);
-      } else {
-        m.content = buildContextReceipt(tracker.fileMemories.get(meta.filePath)!);
-        tracker.receiptCallIds.add(id);
-        renderedReceipts.add(meta.filePath);
-      }
-      total -= before - m.content.length;
-      folded++;
-      continue;
-    }
-
-    // 3. Generic fallback for other large tool outputs (avoid re-read triggers)
-    if (m.content.length < 400 || m.content.startsWith("[较早的工具输出已折叠")) continue;
-    const before = m.content.length;
-    m.content = `[较早的工具输出已折叠，原 ${before} 字符；关键结论请查阅 save_notes，勿盲目重复调用] ${m.content.slice(0, 160).replace(/\s+/g, " ")}…`;
-    total -= before - m.content.length;
-    folded++;
-  }
-
-  // 4. 仍超预算：折叠较早 assistant 里体积很大的 write_file / edit_file 参数
-  if (total > budget) {
-    const cut = messages.length - keepRecent * 2;
-    for (let i = 2; i < cut && total > budget; i++) {
-      const m = messages[i] as any;
-      for (const tc of m.tool_calls ?? []) {
-        const raw: string = tc.function?.arguments ?? "";
-        if (raw.length < 2000) continue;
-        try {
-          const a = JSON.parse(raw);
-          for (const k of ["content", "old_text", "new_text"]) {
-            if (typeof a[k] === "string" && a[k].length > 500) {
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘]`;
-            }
-          }
-          const next = JSON.stringify(a);
-          total -= raw.length - next.length;
-          tc.function.arguments = next;
-          folded++;
-        } catch { /* 参数本来就不是合法 JSON，不动它 */ }
-      }
-    }
-  }
-
-  return folded;
 }

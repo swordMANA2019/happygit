@@ -5,7 +5,7 @@ import { resolvePath, isSensitivePath, isUnderAny, type ResolveResult } from "..
 import { classify, decide, type FileOp } from "../policy.js";
 import { autoAllowed } from "../ui/confirm.js";
 import type { ToolCtx } from "./context.js";
-import { recordFileRead, recordFileWrite, recordFileDelete} from "./util.js"
+import { OMITTED_TAG_PREFIX, recordFileRead, recordFileWrite, recordFileDelete} from "./util.js"
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 2000;
@@ -105,6 +105,9 @@ export async function readFile(ctx: ToolCtx, p: unknown, start?: number, end?: n
 }
 
 export async function writeFile(ctx: ToolCtx, p: unknown, content: string): Promise<string> {
+  if (content.includes(OMITTED_TAG_PREFIX)) {
+    return `错误：content 包含历史省略标记（${OMITTED_TAG_PREFIX}... />），已拦截写入。请先调用 read_file 获取完整代码后再写入。`;
+  }
   const r = resolvePath(ctx.root, p, { intent: "write", create: true });
   if (r.status !== "exact" && r.status !== "converged" && r.status !== "new") return hint(r, "写入");
 
@@ -130,6 +133,9 @@ export async function writeFile(ctx: ToolCtx, p: unknown, content: string): Prom
 
 export async function editFile(ctx: ToolCtx, p: unknown, oldText: string, newText: string): Promise<string> {
   if (!oldText) return "old_text 不能为空；新建文件请用 write_file";
+  if (oldText.includes(OMITTED_TAG_PREFIX) || newText.includes(OMITTED_TAG_PREFIX)) {
+    return `错误：old_text 或 new_text 包含历史省略标记（${OMITTED_TAG_PREFIX}... />），已拦截编辑。请先调用 read_file 获取真实代码行后再修改。`;
+  }
   const r = resolvePath(ctx.root, p, { intent: "write" });
   if (r.status !== "exact" && r.status !== "converged") return hint(r, "编辑");
 

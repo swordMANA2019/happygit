@@ -51,12 +51,33 @@ export const TOOLS: Tool[] = [
       description: "列出目录树（自动忽略 node_modules/.git 等）",
       parameters: { type: "object", properties: {
         path: { type: "string" }, depth: { type: "number" } } } } },
-  { type: "function", function: {
-      name: "search_code",
-      description: "在整个项目中按字面量搜索关键字（匹配文件内容，也匹配文件名），返回 文件:行号:内容。只能搜代码里真实存在的标识符/字符串，不能搜 defect/bug 这类抽象概念",
-      parameters: { type: "object", properties: {
-        query: { type: "string" }, max_results: { type: "number" } },
-        required: ["query"] } } },
+  {
+  type: "function",
+  function: {
+    name: "search_code",
+    description: "在项目中按字面量搜索关键字（匹配文件内容与文件名，忽略大小写），返回匹配文件、行号及上下文。局部定位任务应在 list_files 后优先使用本工具，而非盲目 read_file。仅支持代码、日志或文档中真实存在的字面量（如函数名、变量、路由、报错文本），不支持自然语言或抽象概念（如 'bug'、'性能问题'）的语义搜索。",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "字面量关键字或文件名片段；如需同时排查多个变体词根（如 userId 和 user_id），可在同一轮并行调用多次 search_code",
+        },
+        sub_path: {
+          type: "string",
+          description:
+            "可选：限定搜索的子目录或单文件路径（如 'packages/web' 或 'src/auth'），结果过多或需在指定目录内排查时传入",
+        },
+        max_results: {
+          type: "number",
+          description: "最大返回条数，默认 40",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  },
   { type: "function", function: {
       name: "update_plan",
       description: "创建/更新任务计划（整体替换）。非平凡任务开始时先建计划，推进过程中随时更新每一步的状态。计划会固定显示在你的系统提示里，不会被历史压缩丢掉。",
