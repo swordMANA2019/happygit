@@ -13,6 +13,7 @@ import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config.js
 import {
   type Msg, addNote, BackgroundCompactor, saveConversation, loadConversation, clearConversation,
 } from "./memory.js";
+import { watchFold } from "./foldlog.js";
 import { buildDiffs, type FileDiff } from "./ui/diffview.js";
 import { JobManager } from "./tools/jobs.js";
 import { McpManager } from "./mcp.js";
@@ -134,7 +135,7 @@ export class Session {
     this.controller = c;
     try {
       // 每个回合开始前：套用后台已做好的历史摘要（没好就等；历史仍然太长则现场压缩）
-      if (this.backend === "native") await this.compactor.settle(this.messages, this.model, c.signal);
+      if (this.backend === "native") await watchFold(this.messages, "回合开始", () => this.compactor.settle(this.messages, this.model, c.signal));
       return await fn(c.signal);
     } finally {
       this.controller = null;

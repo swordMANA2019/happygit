@@ -9,10 +9,12 @@ import { formatTrace, type TraceEvent } from "../trace.js";
 export type ServerLog = {
   backend(chatId: string, stream: "out" | "err", text: string): void;
   react(chatId: string, ev: TraceEvent): void;
+  /** 调试信息（如历史折叠记录）：和 ReAct 轨迹写进同一个 react 日志，第一行带时间戳，后续行缩进 */
+  debug(chatId: string, text: string): void;
 };
 
 export function openServerLog(dataDir: string | null): ServerLog {
-  if (!dataDir) return { backend: () => {}, react: () => {} };
+  if (!dataDir) return { backend: () => {}, react: () => {}, debug: () => {} };
   const dir = path.join(dataDir, "logs");
   try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 只影响落盘 */ }
 
@@ -30,6 +32,10 @@ export function openServerLog(dataDir: string | null): ServerLog {
     },
     react(chatId, ev) {
       append(`react-${chatId}.log`, `${new Date().toISOString()} ${formatTrace(ev).replace(/^\n/, "")}\n`);
+    },
+    debug(chatId, text) {
+      const [first, ...rest] = text.split("\n");
+      append(`react-${chatId}.log`, `${new Date().toISOString()} ${first}\n${rest.map((l) => `    ${l}\n`).join("")}`);
     },
   };
 }

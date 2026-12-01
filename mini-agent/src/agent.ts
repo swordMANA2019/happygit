@@ -9,6 +9,7 @@ import { searchCode, resetSearchLedger } from "./tools/search.js";
 import { JobManager, runCommandJob, jobOutput, stopJob, listJobs } from "./tools/jobs.js";
 import { readDocument, loadImage } from "./tools/docs.js";
 import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./context_manager.js";
+import { watchFold } from "./foldlog.js";
 import { discoverSkills, loadSkillText } from "./skills.js";
 import { isMcpToolName, type McpManager } from "./mcp.js";
 import type { ToolCtx, ApproveFn } from "./tools/context.js";
@@ -119,6 +120,19 @@ const TRIVIAL_CMD = /^\s*(cat|ls|dir|type|echo|pwd|cd|head|tail|wc|find|tree|whi
 const FAILED_OBSERVATION = /^\[(工具错误|参数错误|已拒绝|命令失败|命令已被终止|未知工具|已中断)/;
 
 const PARALLEL_SET = new Set<string>([...READ_TOOL_NAMES, "delegate"]);
+/** 同一轮里并发执行的 run_command 最多几条（再多只会互相抢 CPU，让每条都变慢甚至超时） */
+const MAX_PARALLEL_COMMANDS = 4;
+
+/** 工具调用的参数对象；JSON 非法返回 null */
+function argsOf(tc: any): any {
+  try { return JSON.parse(tc.function.arguments || "{}"); } catch { return null; }
+}
+
+/** 对 0..n-1 调用 fn，最多 limit 个同时在跑（按下标顺序领取） */
+async function runLimited(n: number, limit: number, fn: (i: number) => Promise<void>): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, n) }, async () => { while (next < n) await fn(next++); }));
+}
 /** 轮询类调用：合法地反复出现，不参与"原地打转"检测 */
 const POLLING_SET = new Set<string>(["job_output", "list_jobs"]);
 
@@ -472,7 +486,7 @@ async function callLLM(
 
       if (info.contextOverflow && !overflowHandled) {
         overflowHandled = true;
-        const n = compactMessages(messages, ctx, Math.floor(CONTEXT_CHAR_BUDGET / 3), 4);
+        const n = await watchFold(messages, "上下文超限重试", () => compactMessages(messages, ctx, Math.floor(CONTEXT_CHAR_BUDGET / 3), 4), !quiet);
         console.error(`[llm] 上下文超限，已折叠 ${n} 处旧输出后重试`);
         if (n > 0) continue;
       }
@@ -553,6 +567,16 @@ export async function runAgent(userContent: string, context: string, opts: Agent
   const seen = new Map<string, number>();
   let evidence: AgentResult["evidence"] = { runs: 0, lastOk: null, lastCmd: "" };
 
+  /** 记录"改完之后跑过的有意义的命令"。一批并发命令一起记：失败的排在最后记，所以只要有一条失败，lastOk 就是 false，与谁先跑完无关 */
+  const noteRuns = (runs: Array<{ command: string; res: string }>) => {
+    const failed = (r: { res: string }) => /^\[(命令失败|命令已被终止|工具错误|参数错误|已中断)/.test(r.res);
+    const real = runs.filter((r) => !r.res.startsWith("[已拒绝]") && !TRIVIAL_CMD.test(r.command));
+    for (const r of real.sort((a, b) => Number(failed(a)) - Number(failed(b)))) {
+      const bg = /^\[(已在后台|仍在运行)/.test(r.res);
+      evidence = { runs: evidence.runs + 1, lastOk: bg ? null : !failed(r), lastCmd: r.command };
+    }
+  };
+
   const result = (status: AgentStatus, text: string): AgentResult =>
     ({ status, text, messages, steps: step, toolCalls, commandRuns: ctx.commandRuns, evidence, workspace: ws, pptEdits });
 
@@ -560,9 +584,11 @@ export async function runAgent(userContent: string, context: string, opts: Agent
     for (step = 1; step <= maxSteps; step++) {
       if (signal?.aborted) return result("aborted", lastText || "已中断");
 
-      foldOldWrites(messages, ctx);
-      foldOldToolOutputs(messages,ctx);
-      compactMessages(messages, ctx);
+      await watchFold(messages, `步骤 ${step}`, () => {
+        foldOldWrites(messages, ctx);
+        foldOldToolOutputs(messages, ctx);
+        compactMessages(messages, ctx);
+      }, !opts.sub);
       if (messages[0]?.role === "system") messages[0] = makeSys();
       currentStepLabel = `步骤 ${step}`;
       const out = await callLLM(messages, ctx, opts.model, signal, !!opts.sub);
@@ -591,6 +617,10 @@ export async function runAgent(userContent: string, context: string, opts: Agent
       if (!opts.sub && (msg.content?.trim() || out.reasoning)) emitTrace({ kind: "thought", step, text: msg.content?.trim() ?? "", detail: out.reasoning });
 
       /* ---- action + observation ---- */
+      // 同一轮里的多条 run_command 视为互相独立（模型被要求把有依赖的写成一条 && 命令）：并发执行。
+      // 含 background=true 的一轮不并发——那通常是"先启动服务、再访问它"，有先后
+      const cmdBatch = calls.length > 1 && calls.every((tc) => tc.function.name === "run_command" && argsOf(tc)?.background !== true);
+
       const runOne = async (tc: any): Promise<string> => {
         const fn: string = tc.function.name;
         let args: any;
@@ -619,20 +649,19 @@ export async function runAgent(userContent: string, context: string, opts: Agent
         if (PPT_WRITE_SET.has(fn) || (fn === "ppt_lint" && args.fix)) {
           if (res.startsWith("已") || res.includes("已自动修复")) pptEdits++;   // 成功（含部分成功）才算改动
         }
-        if (fn === "run_command" && !res.startsWith("[已拒绝]") && !TRIVIAL_CMD.test(String(args.command ?? ""))) {
-          const failed = /^\[(命令失败|命令已被终止|工具错误|参数错误|已中断)/.test(res);
-          const bg = /^\[(已在后台|仍在运行)/.test(res);
-          evidence = { runs: evidence.runs + 1, lastOk: bg ? null : !failed, lastCmd: String(args.command ?? "") };
-        }
+        if (fn === "run_command" && !cmdBatch) noteRuns([{ command: String(args.command ?? ""), res }]);
         if (n === 3) res += `\n[提示] 你已第 ${n} 次执行完全相同的调用且没有任何新进展。请换一种思路，或结束并说明阻塞点。`;
         return res;
       };
 
       const batch = calls.every((tc) => PARALLEL_SET.has(tc.function.name));
       const results: string[] = new Array(calls.length);
-      if (batch) {
-        // 纯读操作互不依赖，并发执行
-        await Promise.all(calls.map(async (tc, i) => { results[i] = await runOne(tc); }));
+      if (batch || cmdBatch) {
+        // 纯读操作 / 互相独立的命令：并发执行（命令最多同时 MAX_PARALLEL_COMMANDS 条）
+        await runLimited(calls.length, cmdBatch ? MAX_PARALLEL_COMMANDS : calls.length, async (i) => {
+          results[i] = signal?.aborted ? "[已中断，未执行]" : await runOne(calls[i]);
+        });
+        if (cmdBatch) noteRuns(calls.flatMap((tc, i) => { const a = argsOf(tc); return a ? [{ command: String(a.command ?? ""), res: results[i] }] : []; }));
       } else {
         for (let i = 0; i < calls.length; i++) {
           // 中断时也必须给每个 tool_call 配一条 tool 消息，否则会话无法继续

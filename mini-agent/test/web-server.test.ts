@@ -9,7 +9,7 @@ import { buildFileDiff } from "../src/ui/diffview.js";
 import { captureConsole } from "../src/ui/capture.js";
 import { findCustomIcon } from "../src/ui/icon.js";
 import { deriveTitle } from "../src/server.js";
-import { say, emitTrace } from "../src/trace.js";
+import { say, emitTrace, debugTrace } from "../src/trace.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-"));
 const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-out-"));
@@ -421,6 +421,36 @@ test("repo list is remembered across restarts (dataDir) and forgets directories 
     assert.equal(repos.includes(path.resolve(gone)), false);
     assert.equal(u2.chats().length, 1, "chats themselves start fresh; only the repo list is remembered");
   } finally { for (const d of [data, keep, gone]) fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test("debug lines (e.g. the fold log) go to the react log file only: timestamped, indented, and never sent to the page", async () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-debug-"));
+  try {
+    const ui = await startServer({
+      cwd: tmp, dataDir: data, captureConsole: false,
+      exec: async () => {
+        debugTrace("[折叠@步骤3] 折叠 1 处｜消息 9→9 条\n  tool call_a list_files(x) 5800→900");
+        emitTrace({ kind: "thought", text: "visible thought" });
+        return "handled";
+      },
+    });
+    servers.push(ui);
+    const ev = listen(ui);
+    await ev.waitFor((e) => e.t === "state");
+    await request(ui, "POST", "/api/input", { body: { text: "hello" } });
+    await ev.waitFor((e) => e.t === "trace");
+    await ev.waitFor((e) => e.t === "busy" && e.busy === false);
+
+    const logs = path.join(data, "logs");
+    const file = fs.readdirSync(logs).find((n) => /^react-.*\.log$/.test(n));
+    assert.ok(file, "react log exists");
+    const text = fs.readFileSync(path.join(logs, file!), "utf8");
+    assert.match(text, /^\d{4}-\d\d-\d\dT[\d:.]+Z \[折叠@步骤3\] 折叠 1 处｜消息 9→9 条$/m);
+    assert.match(text, /^ {6}tool call_a list_files\(x\) 5800→900$/m);
+    assert.match(text, /visible thought/, "normal ReAct events are still logged");
+    assert.doesNotMatch(JSON.stringify(ev.events), /折叠@/, "the page never receives debug lines");
+    ev.close();
+  } finally { fs.rmSync(data, { recursive: true, force: true }); }
 });
 
 test("app icon: page declares one; built-in svg by default; a user-supplied icon.png wins; favicon.ico is the same image", async () => {

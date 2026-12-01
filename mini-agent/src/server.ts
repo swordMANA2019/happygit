@@ -290,6 +290,7 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
     try {
       await owner.run(chat, () => uiContext.run({
         say: (s) => emitChat(chat, { t: "out", stream: "out", text: s }),
+        debug: (text) => serverLog.debug(chat.id, text),   // 只进日志文件，不发给界面
         trace: (ev) => {
           // 后端日志里一段流式思考只记一行：攒到结束再写
           if (ev.kind === "thought" && ev.id && (ev.append || ev.done)) {

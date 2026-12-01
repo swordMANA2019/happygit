@@ -27,7 +27,7 @@
     "test:all": "npm run test:agent --silent && npm run test:sdk --silent",
     "test:sdk": "npm test -w @mini-agent/ppt-sdk",
     "pretest:agent": "npm run build:web --silent",
-    "test:agent": "node --import tsx --test test/cursor-backend.test.ts test/web-server.test.ts test/skills.test.ts test/skills-prompt.test.ts test/search.test.ts test/search-output.test.ts"
+    "test:agent": "node --import tsx --test test/cursor-backend.test.ts test/web-server.test.ts test/skills.test.ts test/skills-prompt.test.ts test/search.test.ts test/search-output.test.ts test/foldlog.test.ts test/foldlog-e2e.test.ts test/parallel-commands.test.ts"
   },
   "dependencies": {
     "@mini-agent/ppt-sdk": "*",

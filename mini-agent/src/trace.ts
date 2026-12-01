@@ -42,9 +42,16 @@ export type TraceEvent = {
 export type UiContext = {
   trace(ev: TraceEvent): void;
   say(text: string): void;
+  /** 仅供调试：只写进后端日志，界面和终端都不显示（没有提供就什么也不做） */
+  debug?(text: string): void;
 };
 
 export const uiContext = new AsyncLocalStorage<UiContext>();
+
+/** 调试信息（如历史折叠记录）：只进后端日志文件，不影响界面/终端输出 */
+export function debugTrace(text: string): void {
+  uiContext.getStore()?.debug?.(text);
+}
 
 const preview = (s: string, n: number) => (s.length > n ? s.slice(0, n) + " …" : s);
 

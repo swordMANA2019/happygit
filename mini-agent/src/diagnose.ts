@@ -42,8 +42,8 @@ export async function diagnose(task: string, root: string, opts: DiagnoseOpts): 
   // 1. 先跑验证器，拿客观事实
   const outputs: string[] = [];
   let hasRealErrors = false;
-  for (const cmd of cmds) {
-    const v = await runVerify(root, cmd, opts.signal);
+  // 验证器彼此独立：并发跑（与 fix.ts 的基线验证一致），总用时 = 最慢的那个
+  for (const v of await Promise.all(cmds.map((cmd) => runVerify(root, cmd, opts.signal)))) {
     // 只有"代码层失败"才算真实缺陷；验证器没跑起来（环境/超时）要单独标注
     const label = v.ok ? "PASS" : v.kind === "code" ? "FAIL" : v.kind === "timeout" ? "超时·非代码缺陷" : "环境问题·非代码缺陷";
     if (!v.ok && v.kind === "code") hasRealErrors = true;
