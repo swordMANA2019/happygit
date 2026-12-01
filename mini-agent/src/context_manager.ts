@@ -10,6 +10,8 @@ import {OMITTED_TAG_PREFIX} from "./tools/util.js"
 // ============================================================================
 
 const MIN_SAVINGS = 800; // Minimum net character savings required to fold into a receipt
+/** search_code 结果在最近这么多条工具输出之内保持原样，更早的就折叠成命中索引（其它工具输出见 foldOldToolOutputs 的 keepRecent） */
+export const SEARCH_KEEP_RECENT = 3;
 const MAX_RECEIPT_OUTLINE_LINES = 25; // Cap outline entries so huge files don't create huge receipts
 
 
@@ -149,7 +151,12 @@ function foldToolOutputsPass(
   const renderedReceipts = new Set<string>();
 
   const toolIdx = messages.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
-  const old = toolIdx.slice(0, Math.max(toolIdx.length - keepRecent, 0));
+  // search_code 的结果只用来定位：定位之后下一步是 read_file，所以比其它工具输出更早折叠
+  // （折叠后仍保留"共 N 处/是否完整"和 file:line 索引，不会让模型忘记搜过什么）
+  const cutAll = Math.max(toolIdx.length - keepRecent, 0);
+  const cutSearch = Math.max(toolIdx.length - Math.min(SEARCH_KEEP_RECENT, keepRecent), 0);
+  const old = toolIdx.filter((idx, pos) =>
+    pos < cutAll || (pos < cutSearch && callMeta.get((messages[idx] as any).tool_call_id)?.name === "search_code"));
   let folded = 0;
 
   for (const i of old) {

@@ -5,7 +5,7 @@ import {
 import { runPptTool } from "./tools/ppt.js";
 import type { PptBridge } from "@mini-agent/ppt-sdk";
 import { readFile, writeFile, editFile, deleteFile, listFiles } from "./tools/fs.js";
-import { searchCode } from "./tools/search.js";
+import { searchCode, resetSearchLedger } from "./tools/search.js";
 import { JobManager, runCommandJob, jobOutput, stopJob, listJobs } from "./tools/jobs.js";
 import { readDocument, loadImage } from "./tools/docs.js";
 import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./context_manager.js";
@@ -158,6 +158,9 @@ async function dispatch(name: string, args: any, ctx: ToolCtx): Promise<string> 
   const bad = validateArgs(name, args);
   if (bad) return `[参数错误] ${name}：${bad}。请按工具 schema 重新调用。`;
 
+  // 可能改动磁盘的工具：之前的搜索结果（本轮搜索账本）从此作废，之后的 search_code 必须重新扫描
+  if (WRITE_SET.has(name) || AGENT_ONLY_SET.has(name) || PPT_WRITE_SET.has(name) || isMcpToolName(name)) resetSearchLedger(ctx);
+
   try {
     // 第一次写入前的钩子（基线验证）；钩子自己保证只执行一次，且失败不能阻止写入
     let note = "";
@@ -177,7 +180,7 @@ async function dispatch(name: string, args: any, ctx: ToolCtx): Promise<string> 
       }
       case "save_notes":  return saveNotes(ctx.state, args);
       case "list_files":  return await listFiles(ctx, args.path ?? ".", args.depth ?? 3);
-      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path);
+      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path, args.queries);
       case "read_document": return await readDocument(ctx, args.path, args.start_page, args.end_page);
       case "view_image":  return await loadImage(ctx, args.path);
       case "ppt_read": case "ppt_edit": case "ppt_lint": case "ppt_look":

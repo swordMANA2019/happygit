@@ -42,71 +42,199 @@ interface ContentHit {
   lines: string[];
 }
 
+/** 单次 search_code 结果的字符预算（含开头摘要）。超出时逐级降低细节，而不是按命中条数硬切 */
+export const SEARCH_OUTPUT_BUDGET = Number(process.env.AGENT_SEARCH_OUTPUT_CHARS ?? 6000);
+/** 每个文件最多展示几条命中（其余只计数）：一个嘈杂文件不能占满整个结果 */
+export const MAX_HITS_PER_FILE = 5;
+/** 总命中数超过它，就明确告诉模型"查询过宽"，并给出按顺序的处理步骤 */
+export const BROAD_QUERY_HITS = 100;
+
+export interface FormatOpts {
+  /** 搜索范围的可读描述，如"整个项目（含所有子目录）" */
+  scopeLabel?: string;
+  /** 多个备选关键字时，每个关键字的显示名（与构造时的 tests 一一对应） */
+  labels?: string[];
+  /** 省略开头的"范围/总数/分布"摘要行（结果由已有搜索推导而来时，调用方自己写说明） */
+  omitHeader?: boolean;
+  /** 输出字符预算，默认 SEARCH_OUTPUT_BUDGET */
+  budget?: number;
+  /** 因为是锁文件/压缩文件/生成文件而没有搜索内容的文件个数 */
+  noiseSkipped?: number;
+}
+
+/**
+ * 搜索结果收集器。只保存前 maxResults 条明细（每个文件最多 MAX_HITS_PER_FILE 条）；其余继续"计数"
+ * （总数、文件数、按目录的分布、命中最多的文件、每个关键字各命中多少），这样模型能知道"到底还有多少、在哪里"，
+ * 而不是靠猜子目录去重复搜索。输出大小由字符预算决定（见 format）。
+ */
 export class SearchHitCollector {
   private fileMatches: string[] = [];
+  private fileMatchRel: string[] = [];
   private contentHits: ContentHit[] = [];
+  private extra = 0;
+  /** 有命中的文件（内容命中或文件名命中） */
+  private fileSet = new Set<string>();
+  /** 每个文件的内容命中总数 / 已保存的明细数 */
+  private contentCounts = new Map<string, number>();
+  private storedPerFile = new Map<string, number>();
+  private dirCounts = new Map<string, number>();
+  private queryCounts: number[];
+  /** 超出明细上限后因为时间预算提前停止计数时置 false：总数只是下限 */
+  countExact = true;
 
-  constructor(private readonly maxResults: number) {}
+  constructor(private readonly maxResults: number, private readonly tests: RegExp[] = []) {
+    this.queryCounts = tests.map(() => 0);
+  }
 
+  /** 明细已满（调用方据此决定何时开始计时；不再用于提前结束扫描） */
   get isFull(): boolean {
     return this.fileMatches.length + this.contentHits.length >= this.maxResults;
   }
 
   get hasHits(): boolean {
-    return this.fileMatches.length > 0 || this.contentHits.length > 0;
+    return this.total > 0;
+  }
+
+  get total(): number {
+    return this.fileMatches.length + this.contentHits.length + this.extra;
+  }
+
+  /** 已保存的明细条数 */
+  get stored(): number {
+    return this.fileMatches.length + this.contentHits.length;
+  }
+
+  /** 有命中没能显示出来（总数超限，或某个文件的命中超过每文件上限） */
+  get truncated(): boolean {
+    return this.extra > 0;
+  }
+
+  private tally(relPath: string, text: string, content: boolean): void {
+    this.fileSet.add(relPath);
+    if (content) this.contentCounts.set(relPath, (this.contentCounts.get(relPath) ?? 0) + 1);
+    const segs = relPath.split(/[\\/]/);
+    const dir = segs.slice(0, Math.min(segs.length - 1, 2)).join("/") || "(根目录)";
+    this.dirCounts.set(dir, (this.dirCounts.get(dir) ?? 0) + 1);
+    this.tests.forEach((t, i) => { if (t.test(text)) this.queryCounts[i]++; });
   }
 
   addFileMatch(relPath: string): void {
-    if (!this.isFull) {
-      this.fileMatches.push(`${relPath}: (文件名匹配)`);
-    }
+    this.tally(relPath, relPath.split(/[\\/]/).pop() ?? relPath, false);
+    if (this.isFull) { this.extra++; return; }
+    this.fileMatches.push(`${relPath}: (文件名匹配)`);
+    this.fileMatchRel.push(relPath);
   }
 
   addContentHit(relPath: string, lineIdx: number, lines: string[]): void {
-    if (!this.isFull) {
-      this.contentHits.push({ relPath, lineIdx, lines });
-    }
+    this.tally(relPath, lines[lineIdx], true);
+    const n = this.storedPerFile.get(relPath) ?? 0;
+    if (this.isFull || n >= MAX_HITS_PER_FILE) { this.extra++; return; }
+    this.storedPerFile.set(relPath, n + 1);
+    this.contentHits.push({ relPath, lineIdx, lines });
   }
 
-  /** Dynamically chooses ±3, ±1, or 0 context lines based on hit density and groups by file */
-  format(query: string, skipped: number, requestedContext?: number): string {
-    const notes: string[] = [];
-    if (this.isFull) {
-      notes.push(`（结果已达上限 ${this.maxResults} 条，可能还有更多匹配；可传入更精确的关键词或指定 sub_path）`);
+  /** 命中最多的几个目录（最多两级），如 "src/auth (23), docs (11)" */
+  distribution(limit = 8): string {
+    const rows = [...this.dirCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
+    const more = this.dirCounts.size - rows.length;
+    return rows.map(([d, n]) => `${d} (${n})`).join(", ") + (more > 0 ? ` 等另外 ${more} 个目录` : "");
+  }
+
+  /** 内容命中最多的几个文件，如 "src/a.ts (23), docs/b.md (9)" */
+  topFiles(limit = 5): string {
+    return [...this.contentCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([f, n]) => `${f} (${n})`).join(", ");
+  }
+
+  /**
+   * 从一个"已完整"的搜索结果里，筛出落在 inScope 内、且满足新条件的命中（不重新扫描磁盘）。
+   * 前提由调用方保证：新条件的匹配集合 ⊆ 本次搜索的匹配集合，且本搜索没有被截断。
+   */
+  derive(inScope: (relPath: string) => boolean, tests: RegExp[], maxResults: number): SearchHitCollector {
+    const out = new SearchHitCollector(maxResults, tests);
+    this.fileMatchRel.forEach((rel) => {
+      const name = rel.split(/[\\/]/).pop() ?? rel;
+      if (inScope(rel) && tests.some((t) => t.test(name))) out.addFileMatch(rel);
+    });
+    for (const h of this.contentHits) {
+      if (inScope(h.relPath) && tests.some((t) => t.test(h.lines[h.lineIdx]))) out.addContentHit(h.relPath, h.lineIdx, h.lines);
     }
-    if (skipped > 0) {
-      notes.push(`（另有 ${skipped} 个文件/目录因过大或无法读取被跳过）`);
+    return out;
+  }
+
+  private countText(): string {
+    return this.countExact ? `共 ${this.total} 处` : `至少 ${this.total} 处`;
+  }
+
+  /** 开头的摘要：范围、总数、是否完整、（被截断时）命中最多的文件和分布、下一步怎么做；多个关键字时给出各自的命中数 */
+  summary(opts: FormatOpts = {}): string {
+    const where = opts.scopeLabel ?? "整个项目";
+    const lines: string[] = [];
+    if (!this.truncated) {
+      lines.push(`✔ 范围：${where}｜共 ${this.total} 处匹配（${this.fileSet.size} 个文件）｜结果完整：该范围内没有更多匹配，不需要再换子目录、换大小写或写法重复搜索同一关键词`);
+    } else {
+      lines.push(
+        `⚠ 范围：${where}｜${this.countText()}匹配（${this.fileSet.size}${this.countExact ? "" : "+"} 个文件），仅显示其中 ${this.stored} 条` +
+        `（每个文件最多 ${MAX_HITS_PER_FILE} 条，总数最多 ${this.maxResults} 条）` +
+        (this.contentCounts.size ? `｜命中最多的文件：${this.topFiles()}` : "") +
+        `｜命中分布：${this.distribution()}`,
+      );
+      if (this.total > BROAD_QUERY_HITS) {
+        lines.push(
+          `查询过宽（${this.countText()}），不要指望把结果看全。按顺序处理：` +
+          `① 对「命中分布」里路径名与你当前任务相关的目录，用 sub_path 搜同一关键字；` +
+          `② 或换一个更具体、此前没搜过的关键字（完整的标识符、报错原文）；` +
+          `③ 或对「命中最多的文件」里与任务相关的那个直接 read_file。`,
+        );
+      } else {
+        lines.push(
+          `想看未显示的部分：① 标有「另有 N 处」的文件，直接 read_file；` +
+          `② 其余文件：对「命中分布」里还没出现在下面的目录，用 sub_path 搜同一关键字（不要对已显示的目录重复搜索）。`,
+        );
+      }
     }
-    const tail = notes.length ? `\n${notes.join("\n")}` : "";
-
-    if (!this.hasHits) {
-      return `未找到匹配：${query}${tail}`;
+    if (this.tests.length > 1) {
+      const labels = opts.labels ?? this.tests.map((_, i) => `#${i + 1}`);
+      lines.push(`各关键字命中：${labels.map((l, i) => `${l} ${this.queryCounts[i]}`).join(" ／ ")}`);
     }
+    return lines.join("\n");
+  }
 
-    const adaptiveCtx =
-      this.contentHits.length <= 5 ? 3 :
-      this.contentHits.length <= 12 ? 1 : 0;
-
-    const ctxLines =
-      requestedContext !== undefined
-        ? Math.min(Math.max(0, requestedContext), this.contentHits.length > 10 ? 2 : 10)
-        : adaptiveCtx;
-
-    const out: string[] = [...this.fileMatches];
+  private groupByFile(): Map<string, ContentHit[]> {
     const byFile = new Map<string, ContentHit[]>();
-
     for (const h of this.contentHits) {
       const list = byFile.get(h.relPath) ?? [];
       list.push(h);
       byFile.set(h.relPath, list);
     }
+    return byFile;
+  }
 
-    for (const [relPath, hits] of byFile.entries()) {
-      if (ctxLines === 0) {
-        out.push(`📄 ${relPath} (${hits.length} 处匹配):`);
-        for (const h of hits) {
-          out.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 160)}`);
-        }
+  /**
+   * 按细节档位渲染内容命中：3 / 1 = 上下各 N 行上下文；0 = 每条命中一行；"files" = 每个文件只给命中数和首个命中行。
+   * 每个文件被每文件上限隐藏的命中数会标出来。
+   */
+  private renderTier(tier: 3 | 1 | 0 | "files" | "paths"): string[] {
+    const rows: string[] = [];
+    const hiddenNote = (rel: string): string[] => {
+      const h = (this.contentCounts.get(rel) ?? 0) - (this.storedPerFile.get(rel) ?? 0);
+      return h > 0 ? [`  …该文件另有 ${h} 处匹配未显示（read_file 查看）`] : [];
+    };
+
+    for (const [relPath, hits] of this.groupByFile().entries()) {
+      const total = this.contentCounts.get(relPath) ?? hits.length;
+      if (tier === "paths") {
+        rows.push(`📄 ${relPath} (${total} 处)`);
+        continue;
+      }
+      if (tier === "files") {
+        const f = hits[0];
+        rows.push(`📄 ${relPath} (${total} 处) 首个 ${f.lineIdx + 1}: ${f.lines[f.lineIdx].trim().slice(0, 100)}`);
+        continue;
+      }
+      if (tier === 0) {
+        rows.push(`📄 ${relPath} (${total} 处匹配):`);
+        for (const h of hits) rows.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 160)}`);
+        rows.push(...hiddenNote(relPath));
         continue;
       }
 
@@ -114,10 +242,9 @@ export class SearchHitCollector {
       const fileLen = hits[0].lines.length;
       const hitSet = new Set(hits.map((h) => h.lineIdx));
       const windows: Array<[number, number]> = [];
-
       for (const h of hits) {
-        const s = Math.max(0, h.lineIdx - ctxLines);
-        const e = Math.min(fileLen - 1, h.lineIdx + ctxLines);
+        const s = Math.max(0, h.lineIdx - tier);
+        const e = Math.min(fileLen - 1, h.lineIdx + tier);
         const last = windows[windows.length - 1];
         if (last && s <= last[1] + 1) {
           last[1] = Math.max(last[1], e);
@@ -126,41 +253,87 @@ export class SearchHitCollector {
         }
       }
 
-      out.push(`📄 ${relPath}:`);
+      rows.push(`📄 ${relPath}:`);
       for (const [s, e] of windows) {
         for (let i = s; i <= e; i++) {
           const marker = hitSet.has(i) ? ">" : " ";
-          out.push(`${marker} ${i + 1}: ${hits[0].lines[i].slice(0, 180)}`);
+          rows.push(`${marker} ${i + 1}: ${hits[0].lines[i].slice(0, 180)}`);
         }
-        if (windows.length > 1) out.push("  ---");
+        if (windows.length > 1) rows.push("  ---");
       }
+      rows.push(...hiddenNote(relPath));
+    }
+    return rows;
+  }
+
+  /**
+   * 在字符预算内输出：依次尝试 ±3 行上下文 → ±1 行 → 每条命中一行 → 每个文件一行，取第一个放得下的档位
+   * （命中少就给足上下文，命中多就只给定位信息；定位之后再 read_file 看细节）。最后一档仍超出时才截断行。
+   */
+  format(query: string, skipped: number, opts: FormatOpts = {}): string {
+    const notes: string[] = [];
+    if (skipped > 0) {
+      notes.push(`（另有 ${skipped} 个文件/目录因过大或无法读取被跳过）`);
+    }
+    if ((opts.noiseSkipped ?? 0) > 0) {
+      notes.push(`（已跳过 ${opts.noiseSkipped} 个锁文件/压缩文件/生成文件（package-lock.json、*.min.js、*.generated.* 等）的内容；需要查它们请把具体文件作为 sub_path，或直接 read_file）`);
+    }
+    const tail = notes.length ? `\n${notes.join("\n")}` : "";
+
+    if (!this.hasHits) {
+      return `未找到匹配：${query}｜范围：${opts.scopeLabel ?? "整个项目"}（已搜遍）。大小写、下划线/连字符/驼峰的写法差异已自动兼容，不必再换写法重试；` +
+        `若是词形变化，请搜词根（子串匹配）或把候选放进 queries 一次搜完；仍没有就说明这个词不在代码里，改用 list_files / read_file 或向用户确认${tail}`;
+    }
+    const head = opts.omitHeader ? "" : `${this.summary(opts)}\n`;
+    const budget = opts.budget ?? SEARCH_OUTPUT_BUDGET;
+    const room = Math.max(budget - head.length - tail.length, 400);
+
+    const tiers = [3, 1, 0, "files", "paths"] as const;
+    const noteFor = (t: (typeof tiers)[number]): string =>
+      t === 0 ? "（匹配较多，已省略上下文行；请针对目标文件调用 read_file 查看前后代码）"
+      : t === "files" ? "（命中太多，只列出每个文件的命中数和首个命中行；请针对目标文件调用 read_file）"
+      : t === "paths" ? "（命中文件太多，只列出每个文件的命中数；请针对目标文件调用 read_file，或先缩小范围）"
+      : "";
+
+    let rows: string[] = [];
+    let note = "";
+    for (const t of tiers) {
+      rows = [...this.fileMatches, ...this.renderTier(t)];
+      note = noteFor(t);
+      if (rows.join("\n").length + note.length + 1 <= room) break;
     }
 
-    if (ctxLines === 0 && this.contentHits.length > 0) {
-      out.push(`（匹配较多，已省略上下文行；请针对目标文件调用 read_file 查看前后代码，或传入 sub_path 缩小范围）`);
+    // 最后一档仍然放不下（文件特别多）：按行截断，并说明（档位说明不能被截掉）
+    const notes2: string[] = note ? [note] : [];
+    if (rows.join("\n").length + note.length + 1 > room) {
+      const limit = room - note.length - 140;
+      const kept: string[] = [];
+      let used = 0;
+      for (const r of rows) {
+        if (used + r.length + 1 > limit) break;
+        kept.push(r);
+        used += r.length + 1;
+      }
+      notes2.unshift(`…（受输出长度限制，另有 ${rows.length - kept.length} 行未列出；请缩小范围，或对目标文件 read_file）`);
+      rows = kept;
     }
 
-    return out.join("\n") + tail;
+    return head + [...rows, ...notes2].join("\n") + tail;
   }
 
   /** Builds the strict, context-stripped folded summary directly from structured hits (zero string parsing) */
   formatFolded(query: string, subPath?: string, maxLines = 15): string {
     const scope = subPath ?? "整个工作区";
-    const header = `[已折叠搜索记录 | query="${query}" in ${scope} | 上下文行已省略，保留命中索引；请勿重复相同搜索]`;
+    const state = this.truncated ? "被截断，只保留了部分命中" : "结果完整";
+    const header =
+      `[已折叠搜索记录 | query="${query}" in ${scope} | ${this.countText()}匹配（${this.fileSet.size} 个文件，${state}）` +
+      ` | 上下文行已省略，保留命中索引；请勿重复相同搜索]`;
 
     if (!this.hasHits) return header;
 
     const compactRows: string[] = [...this.fileMatches];
-    const byFile = new Map<string, ContentHit[]>();
-
-    for (const h of this.contentHits) {
-      const list = byFile.get(h.relPath) ?? [];
-      list.push(h);
-      byFile.set(h.relPath, list);
-    }
-
-    for (const [relPath, hits] of byFile.entries()) {
-      compactRows.push(`📄 ${relPath} (${hits.length} 处匹配):`);
+    for (const [relPath, hits] of this.groupByFile().entries()) {
+      compactRows.push(`📄 ${relPath} (${this.contentCounts.get(relPath) ?? hits.length} 处匹配):`);
       for (const h of hits) {
         compactRows.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 120)}`);
       }
@@ -295,14 +468,21 @@ export function recordFileDelete(ctx: ToolCtx, relPath: string): void {
   getFoldTracker(ctx).fileMemories.delete(relPath);
 }
 
+/** search_code 一次调用的标识（折叠历史时用它找回结构化命中）：主关键字 + 备选关键字 + 子路径 */
+export function searchKeyOf(query: unknown, queries: unknown, subPath: unknown): string {
+  const all = [query, ...(Array.isArray(queries) ? queries : [])].filter((x) => typeof x === "string");
+  return `${all.join("|")}::${typeof subPath === "string" ? subPath : ""}`;
+}
+
 export function recordSearchCollector(
   ctx: ToolCtx,
   query: string,
+  queries: unknown,
   subPath: string | undefined,
   collector: SearchHitCollector
 ): void {
-  const key = `${query}::${subPath ?? ""}`;
-  getFoldTracker(ctx).searchCollectors.set(key, { collector, query, subPath });
+  const label = [query, ...(Array.isArray(queries) ? queries : [])].filter((x) => typeof x === "string").join(" | ");
+  getFoldTracker(ctx).searchCollectors.set(searchKeyOf(query, queries, subPath), { collector, query: label, subPath });
 }
 
 /** Helper to map tool_call_id -> { name, filePath } from assistant messages */
@@ -326,7 +506,7 @@ export function getOrBuildCallMeta(messages: Msg[], tracker?: FoldStateTracker):
           if (name === "read_file") {
             filePath = args.path ?? args.file_path ?? args.p;
           } else if (name === "search_code") {
-            searchKey = `${args.query ?? ""}::${args.sub_path ?? ""}`;
+            searchKey = searchKeyOf(args.query ?? "", args.queries, args.sub_path);
           }
         } catch { /* ignore malformed JSON */ }
       }
