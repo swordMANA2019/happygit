@@ -143,7 +143,28 @@ export function disableAutoThinking(): boolean {
   return true;
 }
 /** 每个聊天请求要附加的额外字段（用户的 AGENT_EXTRA_BODY + 自动的思考开关） */
-export function extraBodyFor(model: string): Record<string, unknown> {
+export function extraBodyFor(model: string, forceDeepThink: boolean = false): Record<string, unknown> {
+  // 强制开启：直接返回不带 disabled 的基础参数
+  if (forceDeepThink) {
+    if (!thinkingFlag.noticed) {
+      thinkingFlag.noticed = true;
+      console.log(`[config] 深度思考已强制开启（${model}）`);
+    }
+    // 不同模型的思考字段在这里适配，上层无需关心
+    if (/glm/i.test(model)) {
+      // 智谱 GLM：移除 disabled，启用思考
+      return { thinking: { type: "deep_thinking" }, ...EXTRA_BODY };
+    }
+    if (/qwen/i.test(model)) {
+      return { reasoning_effort: "medium", ...EXTRA_BODY };
+    }
+    if (/deepseek/i.test(model)) {
+      return { reasoning: true, ...EXTRA_BODY };
+    }
+    // 其他模型默认透传，后续新增模型在这里加分支
+    return EXTRA_BODY;
+  }
+
   if (!autoThinkingOff(model)) return EXTRA_BODY;
   if (!thinkingFlag.noticed) {
     thinkingFlag.noticed = true;
