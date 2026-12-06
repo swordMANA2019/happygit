@@ -92,7 +92,7 @@ test("search locations are listed in priority order", async () => {
 test("regression: the built-in skills still parse (name, description, verify)", async () => {
   const builtin = (await discoverSkills(root)).filter((s) => s.source === "builtin");
   const names = builtin.map((s) => s.name);
-  for (const n of ["pptx", "blackbox-testing"]) assert.ok(names.includes(n), `built-in skill ${n} is loaded`);
+  for (const n of ["pptx", "blackbox-testing", "diagnose"]) assert.ok(names.includes(n), `built-in skill ${n} is loaded`);
   for (const s of builtin) {
     assert.ok(s.description.length > 5 && !/^[>|]$/.test(s.description), `${s.name}: sane description (${JSON.stringify(s.description)})`);
     assert.ok(s.body.trim().length > 20, `${s.name}: has a body`);

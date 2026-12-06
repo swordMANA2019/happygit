@@ -1,91 +1,40 @@
 import OpenAI from "openai";
 import {
-  client, toolsFor, buildSystemPrompt, TOOLS, PPT_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, AGENT_ONLY_NAMES, type AgentMode,
-} from "./llm.js";
-import { runPptTool } from "./tools/ppt.js";
+  client, toolsFor, buildSystemPrompt, READ_TOOL_NAMES, type AgentMode,
+} from "../llm.js";
 import type { PptBridge } from "@mini-agent/ppt-sdk";
-import { readFile, writeFile, editFile, deleteFile, listFiles } from "./tools/fs.js";
-import { searchCode, resetSearchLedger } from "./tools/search.js";
-import { JobManager, runCommandJob, jobOutput, stopJob, listJobs } from "./tools/jobs.js";
-import { readDocument, loadImage } from "./tools/docs.js";
+import { JobManager } from "../tools/jobs.js";
+import { dispatchTool, WRITE_SET, PPT_WRITE_SET } from "../tools/dispatch.js";
 import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./context_manager.js";
 import { watchFold } from "./foldlog.js";
-import { discoverSkills, loadSkillText } from "./skills.js";
-import { isMcpToolName, type McpManager } from "./mcp.js";
-import type { ToolCtx, ApproveFn } from "./tools/context.js";
+import type { McpManager } from "../mcp.js";
+import type { ToolCtx } from "../tools/context.js";
+import type { AgentStatus, AgentResult, AgentOpts } from "../type.js";
 import {
   MAX_STEPS, TOOL_OUTPUT_CAP, LLM_MAX_RETRIES, LLM_TIMEOUT_MS, CONTEXT_CHAR_BUDGET,
   LLM_FIRST_TOKEN_MS, LLM_IDLE_MS, LLM_TOTAL_MS, LLM_STREAM, HEARTBEAT_MS, THINK_MAX_CHARS, extraBodyFor, autoThinkingOff, disableAutoThinking, EARLY_FOLD_RATIO,
-} from "./config.js";
-import { stats } from "./stats.js";
-import { classifyLlmError } from "./errors.js";
-import { sleep, truncateMiddle, fmtSecs, withHeartbeat, msgSize} from "./util.js";
-import { Workspace } from "./workspace.js";
-import { resolveCwd } from "./guard.js";
+} from "../config.js";
+import { stats } from "../stats.js";
+import { classifyLlmError } from "../errors.js";
+import { sleep, truncateMiddle, fmtSecs, withHeartbeat, msgSize} from "../util.js";
+import { Workspace } from "../workspace.js";
 import { repairMessages } from "./memory.js";
-import { emptyState, renderStateBlock, updatePlan, saveNotes, type TaskState } from "./taskstate.js";
-import { emitTrace } from "./trace.js";
+import { emptyState, renderStateBlock, type TaskState } from "../taskstate.js";
+import { emitTrace } from "../trace.js";
 
 type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
 /* =========================================================================
- * 类型
+ * 类型：AgentStatus / AgentResult / AgentOpts 是各引擎共用的，定义在 ../type.ts；这里只加 native 引擎自己的参数
  * ========================================================================= */
 
-export type AgentStatus =
-  | "done"       // 模型给出最终回答
-  | "max_steps"  // 步数耗尽
-  | "stuck"      // 反复做同一件事，强制终止
-  | "llm_error"  // LLM 不可用（鉴权/额度/网络，重试后仍失败）
-  | "aborted";   // 用户中断
-
-export type AgentResult = {
-  status: AgentStatus;
-  text: string;
-  /** 完整对话；可作为下一次 runAgent 的 opts.messages 以保持会话连续 */
-  messages: Msg[];
-  steps: number;
-  toolCalls: number;
-  /** 本次真正执行了多少次 run_command（自测验证用它判断"模型是不是真的跑过命令"） */
-  commandRuns: number;
-  /** 最近一次写入之后模型自己运行过的"有意义的命令"（排除 cat/ls 之类）：数量、最后一条是否成功、命令文本 */
-  evidence: { runs: number; lastOk: boolean | null; lastCmd: string };
-  workspace: Workspace;
-  /** 本次成功改动 PowerPoint 的次数（ppt_edit / ppt_open / ppt_save / ppt_lint fix）；改动在 PowerPoint 里，不在项目文件里 */
-  pptEdits?: number;
-};
-
-export type AgentOpts = {
-  /** 会话的工作目录 —— 不再有全局 ROOT/process.cwd() */
-  root: string;
-  sessionId: string;
-  /** 会话级模型 —— 不再有全局可变的模型配置 */
-  model: string;
-  mode?: AgentMode;
-  maxSteps?: number;
-  signal?: AbortSignal;
-  /** 会话历史（会被原地追加）。不传则新开一个会话；system 消息每回合都会按当前 mode 刷新 */
-  messages?: Msg[];
-  workspace?: Workspace;
-  /** 原始任务描述（风险评分用），默认取 userContent */
-  task?: string;
-  approve?: ApproveFn;
-  approved?: Set<string>;
-  /** 用户授权过只读访问的项目外目录（Session 持有，跨回合保留） */
-  extraRoots?: Set<string>;
-  /** 首次读取项目外目录时征求同意 */
-  askExternal?: (dir: string) => Promise<boolean>;
-  beforeWrite?: () => Promise<string | void>;
-  /** 计划与笔记（由 Session 持有，跨回合保留）；不传则只在本次调用内有效 */
-  state?: TaskState;
+export type NativeOpts = AgentOpts & {
   /** 后台任务管理器（Session 持有，跨回合保留）；不传则用进程级的共享实例 */
   jobs?: JobManager;
   /** 外部工具（MCP）；仅 agent 模式生效 */
   mcp?: McpManager;
   /** PowerPoint 桥接（Session 持有）；传了才会给模型 PPT 工具。子 Agent 不用 */
   ppt?: PptBridge;
-  /** 本次任务用过的技能会被记在这里（fix 用它决定要跑哪些技能声明的验证） */
-  usedSkills?: Set<string>;
   /** 子 Agent：只读、不能再 delegate、不向终端打印过程 */
   sub?: boolean;
 };
@@ -93,32 +42,18 @@ export type AgentOpts = {
 let sharedJobs: JobManager | null = null;
 const defaultJobs = () => (sharedJobs ??= new JobManager());
 
-/** 同时运行的子 Agent 数量上限（防止一次 10 个 delegate 把接口限流） */
-const MAX_PARALLEL_SUBAGENTS = 3;
-let activeSubs = 0;
-const subQueue: Array<() => void> = [];
-async function withSubSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeSubs >= MAX_PARALLEL_SUBAGENTS) await new Promise<void>((r) => subQueue.push(r));
-  activeSubs++;
-  try { return await fn(); } finally { activeSubs--; subQueue.shift()?.(); }
-}
-
 /* =========================================================================
- * 工具分发：永不抛异常，任何失败都变成"观察"文本回给模型
+ * 一轮里的工具调用怎么排：并发 / 顺序、重复检测、验证证据。
+ * 单个工具怎么执行见 tools/dispatch.ts（dispatchTool）
  * ========================================================================= */
 
-const READ_SET = new Set<string>(READ_TOOL_NAMES);
-const WRITE_SET = new Set<string>(WRITE_TOOL_NAMES);
-const AGENT_ONLY_SET = new Set<string>(AGENT_ONLY_NAMES);
-/** 会改动演示文稿/文件的 PPT 工具：ask 模式拒绝（ppt_lint 的 fix 在处理函数里单独拦） */
-const PPT_WRITE_SET = new Set<string>(["ppt_edit", "ppt_open", "ppt_save"]);
-/** 互不依赖、可以同一轮并发执行的调用：纯读 + 子 Agent */
 /** 只是"看一眼"的命令：不能算作"改完后验证过"的证据 */
 const TRIVIAL_CMD = /^\s*(cat|ls|dir|type|echo|pwd|cd|head|tail|wc|find|tree|which|where|get-content|get-childitem|git\s+(status|diff|log|show))\b/i;
 
 /** 工具返回里表示"这次调用没成功"的开头（界面里把这条观察标红） */
 const FAILED_OBSERVATION = /^\[(工具错误|参数错误|已拒绝|命令失败|命令已被终止|未知工具|已中断)/;
 
+/** 互不依赖、可以同一轮并发执行的调用：纯读 + 子 Agent */
 const PARALLEL_SET = new Set<string>([...READ_TOOL_NAMES, "delegate"]);
 /** 同一轮里并发执行的 run_command 最多几条（再多只会互相抢 CPU，让每条都变慢甚至超时） */
 const MAX_PARALLEL_COMMANDS = 4;
@@ -135,112 +70,6 @@ async function runLimited(n: number, limit: number, fn: (i: number) => Promise<v
 }
 /** 轮询类调用：合法地反复出现，不参与"原地打转"检测 */
 const POLLING_SET = new Set<string>(["job_output", "list_jobs"]);
-
-function validateArgs(name: string, args: any): string | null {
-  const def = (TOOLS.find((t) => (t as any).function.name === name) ?? PPT_TOOLS.find((t) => (t as any).function.name === name)) as any;
-  if (!def) return null;
-  const schema = def.function.parameters;
-  if (args === null || typeof args !== "object" || Array.isArray(args)) return "参数必须是 JSON 对象";
-  for (const key of schema.required ?? []) {
-    if (args[key] === undefined || args[key] === null) return `缺少必填参数 ${key}`;
-  }
-  for (const [key, spec] of Object.entries<any>(schema.properties ?? {})) {
-    const v = args[key];
-    if (v === undefined || v === null) continue;
-    if (spec.type === "string" && typeof v !== "string") return `参数 ${key} 必须是字符串`;
-    if (spec.type === "number" && typeof v !== "number") return `参数 ${key} 必须是数字`;
-  }
-  return null;
-}
-
-function explainFsError(name: string, args: any, e: any): string {
-  const p = args?.path ?? "";
-  switch (e?.code) {
-    case "ENOENT": return `[工具错误] 路径不存在：${p}。请先用 list_files / search_code 确认正确路径。`;
-    case "EISDIR": return `[工具错误] ${p} 是目录，不是文件。`;
-    case "EACCES":
-    case "EPERM":  return `[工具错误] 没有权限访问 ${p}（${e.code}）。这是环境限制，请换其它文件或在总结中说明。`;
-    case "ENOSPC": return `[工具错误] 磁盘空间不足，无法写入。这是环境问题，请停止写入并在总结中说明。`;
-    default:       return `[工具错误] ${name} 失败：${e?.message ?? e}`;
-  }
-}
-
-async function dispatch(name: string, args: any, ctx: ToolCtx): Promise<string> {
-  if (ctx.mode === "ask" && (WRITE_SET.has(name) || AGENT_ONLY_SET.has(name) || PPT_WRITE_SET.has(name) || isMcpToolName(name))) {
-    return "[已拒绝] 当前为只读模式，没有写文件/执行命令/调用外部工具的权限。";
-  }
-  const bad = validateArgs(name, args);
-  if (bad) return `[参数错误] ${name}：${bad}。请按工具 schema 重新调用。`;
-
-  // 可能改动磁盘的工具：之前的搜索结果（本轮搜索账本）从此作废，之后的 search_code 必须重新扫描
-  if (WRITE_SET.has(name) || AGENT_ONLY_SET.has(name) || PPT_WRITE_SET.has(name) || isMcpToolName(name)) resetSearchLedger(ctx);
-
-  try {
-    // 第一次写入前的钩子（基线验证）；钩子自己保证只执行一次，且失败不能阻止写入
-    let note = "";
-    if (WRITE_SET.has(name) && ctx.beforeWrite) {
-      try { note = (await ctx.beforeWrite()) || ""; } catch { /* 附加信息，失败就没有 */ }
-    }
-    const withNote = (s: string) => (note ? `${s}\n\n${note}` : s);
-    switch (name) {
-      case "read_file":   return await readFile(ctx, args.path, args.start_line, args.end_line);
-      case "write_file":  return withNote(await writeFile(ctx, args.path, args.content));
-      case "edit_file":   return withNote(await editFile(ctx, args.path, args.old_text, args.new_text));
-      case "delete_file": return withNote(await deleteFile(ctx, args.path));
-      case "update_plan": {
-        const out = updatePlan(ctx.state, args);
-        if (ctx.depth === 0) emitTrace({ kind: "plan", text: out });
-        return out;
-      }
-      case "save_notes":  return saveNotes(ctx.state, args);
-      case "list_files":  return await listFiles(ctx, args.path ?? ".", args.depth ?? 3);
-      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path, args.queries);
-      case "read_document": return await readDocument(ctx, args.path, args.start_page, args.end_page);
-      case "view_image":  return await loadImage(ctx, args.path);
-      case "ppt_read": case "ppt_edit": case "ppt_lint": case "ppt_look":
-      case "asset_search": case "ppt_open": case "ppt_save":
-        return await runPptTool(ctx, name, args);   // 实现在 @mini-agent/ppt-sdk，见 tools/ppt.ts 的适配
-      case "use_skill": {
-        const { text, skill } = await loadSkillText(await discoverSkills(ctx.root), args.name);
-        if (skill) ctx.usedSkills.add(skill.name);
-        return text;
-      }
-      case "run_command": {
-        const cwd = resolveCwd(ctx.root, args.cwd);
-        ctx.commandRuns++;
-        return await runCommandJob(ctx.jobs, args.command, {
-          cwd, timeoutMs: args.timeout_ms, background: args.background === true, signal: ctx.signal,
-        });
-      }
-      case "job_output":  return await jobOutput(ctx.jobs, args.job_id, args.wait_ms, ctx.signal);
-      case "stop_job":    return stopJob(ctx.jobs, args.job_id);
-      case "list_jobs":   return listJobs(ctx.jobs);
-      case "delegate": {
-        if (ctx.depth > 0) return "[已拒绝] 子 Agent 不能再创建子 Agent，请自己直接完成。";
-        const task = String(args.task);
-        return await withSubSlot(async () => {
-          console.log(`\n🔀 子任务开始：${preview(task.replace(/\s+/g, " "), 120)}`);
-          const r = await runAgent(task, `## 运行环境\n- 项目根：${ctx.root}`, {
-            root: ctx.root, sessionId: ctx.sessionId, model: ctx.model, mode: "ask", sub: true,
-            maxSteps: 20, signal: ctx.signal, jobs: ctx.jobs, extraRoots: ctx.extraRoots,
-          });
-          console.log(`🔀 子任务结束（${r.status}，${r.steps} 步）`);
-          return truncateMiddle(r.status === "done" ? r.text : `[子任务未完成：${r.status}] ${r.text}`, 8000);
-        });
-      }
-      default:
-        if (ctx.mcp && isMcpToolName(name)) {
-          if (name === "mcp_search_tools") return ctx.mcp.search(args.query);
-          if (name === "mcp_call") return await ctx.mcp.call(String(args.name), args.arguments, ctx.signal);
-          return await ctx.mcp.call(name, args, ctx.signal);
-        }
-        return `[未知工具] ${name}。可用工具：${TOOLS.map((t) => (t as any).function.name).join(", ")}`;
-    }
-  } catch (e: any) {
-    return explainFsError(name, args, e);
-  }
-}
-
 
 /* =========================================================================
  * LLM 调用：重试 + 退避 + 上下文溢出自救 + 可中断
@@ -267,10 +96,10 @@ type Completion = OpenAI.Chat.Completions.ChatCompletion;
  * 一次性（非流式）请求：整个响应必须在 LLM_TIMEOUT_MS 内返回。
  * 写长文件（比如几百行的训练脚本）时模型要生成很久，这种方式很容易超时——所以默认走下面的流式版本。
  */
-async function completeOnce(messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[], model: string, signal: AbortSignal | undefined, quiet: boolean): Promise<Completion> {
+async function completeOnce(messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[], model: string, signal: AbortSignal | undefined, quiet: boolean, deep = false): Promise<Completion> {
   const resp = await withHeartbeat(`等待模型响应（${currentStepLabel}）`, () =>
     client.chat.completions.create(
-      { ...extraBodyFor(model), model, messages, tools, tool_choice: "auto", temperature: 0 } as any,
+      { ...extraBodyFor(model, deep), model, messages, tools, tool_choice: "auto", temperature: 0 } as any,
       { signal, timeout: LLM_TIMEOUT_MS },
     ), { quiet }) as Completion;
   lastCallMeta.usage = (resp as any).usage;
@@ -294,9 +123,9 @@ let warnedThinkingIgnored = false;
  *   首包超时（LLM_FIRST_TOKEN_MS）/ 数据流静默超时（LLM_IDLE_MS）/ 总时长上限（LLM_TOTAL_MS）。
  * 模型只要还在持续输出就不会超时；同时周期性打印"已收到多少字符、正在生成哪个工具调用"，终端不会看起来卡死。
  */
-async function completeStream(messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[], model: string, signal: AbortSignal | undefined, quiet: boolean, thinkCap = 0): Promise<Completion> {
+async function completeStream(messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[], model: string, signal: AbortSignal | undefined, quiet: boolean, thinkCap = 0, deep = false): Promise<Completion> {
   const ac = new AbortController();
-  const extra: any = extraBodyFor(model);
+  const extra: any = extraBodyFor(model, deep);
   const thinkingRequestedOff = extra?.thinking?.type === "disabled" || extra?.enable_thinking === false;
   let thinkOverrun = false;
   let usage: any;
@@ -418,6 +247,8 @@ async function callLLM(
   let timeouts = 0;
   /** 思考超限后的那一次重试：带一条临时提示（不写进历史），且不再设思考上限 */
   let nudge = false;
+  /** 思考研究：强制开启深度思考；思考本来就是要的，所以不设思考上限。接口不认这个参数时降级（见下） */
+  let deep = !!ctx.deepThink;
 
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) return { ok: false, error: "已中断", aborted: true };
@@ -428,8 +259,8 @@ async function callLLM(
         ? [...messages, { role: "user", content: "[系统] 上一次尝试因思考过长被中止。这一步请不要长时间思考：直接调用最合适的工具，或直接给出结论。" }]
         : messages;
       const resp = streamingBroken
-        ? await completeOnce(reqMessages, ctx.tools, model, signal, quiet)
-        : await completeStream(reqMessages, ctx.tools, model, signal, quiet, nudge ? 0 : THINK_MAX_CHARS);
+        ? await completeOnce(reqMessages, ctx.tools, model, signal, quiet, deep)
+        : await completeStream(reqMessages, ctx.tools, model, signal, quiet, nudge || deep ? 0 : THINK_MAX_CHARS, deep);
       if (!resp.choices?.[0]?.message) throw Object.assign(new Error("模型返回了空 choices"), { status: 502 });
       const m: any = resp.choices[0].message;
       const outChars = lastCallMeta.out || ((m.content?.length ?? 0) + (m.tool_calls ?? []).reduce((s: number, t: any) => s + (t.function?.arguments?.length ?? 0), 0));
@@ -461,6 +292,14 @@ async function callLLM(
       if (!streamingBroken && (e?.status === 400 || e?.status === 404 || e?.status === 422 || e?.status === 501) && /stream/i.test(String(e?.message ?? ""))) {
         streamingBroken = true;
         console.error(`[llm] 接口不支持流式响应，已改用一次性响应（长输出更容易超时；可调大 AGENT_LLM_TIMEOUT_MS）`);
+        attempt--;
+        continue;
+      }
+
+      // 接口不认“思考研究”强制附加的思考参数：这一回合不再附加，按普通参数立刻重试（研究提示仍然有效）
+      if (deep && (e?.status === 400 || e?.status === 422) && /thinking|reasoning/i.test(String(e?.message ?? ""))) {
+        deep = false;
+        console.error(`[llm] 接口不支持强制开启思考的参数，这一回合改用普通请求参数（“思考研究”的提示词仍然生效）`);
         attempt--;
         continue;
       }
@@ -510,7 +349,7 @@ async function callLLM(
 
 const preview = (s: string, n: number) => s.length > n ? s.slice(0, n) + " …" : s;
 
-export async function runAgent(userContent: string, context: string, opts: AgentOpts): Promise<AgentResult> {
+export async function runAgent(userContent: string, context: string, opts: NativeOpts): Promise<AgentResult> {
   const mode: AgentMode = opts.mode ?? "agent";
   const maxSteps = opts.maxSteps ?? MAX_STEPS;
   const signal = opts.signal;
@@ -525,7 +364,7 @@ export async function runAgent(userContent: string, context: string, opts: Agent
   const state = opts.state ?? emptyState();
   const makeSys = (): Msg => ({
     role: "system",
-    content: buildSystemPrompt(mode) + (context ? `\n\n${context}` : "") + renderStateBlock(state),
+    content: buildSystemPrompt(mode, !!opts.deepThink && !opts.sub) + (context ? `\n\n${context}` : "") + renderStateBlock(state),
   });
   if (messages[0]?.role === "system") messages[0] = makeSys(); else messages.unshift(makeSys());
 
@@ -554,6 +393,17 @@ export async function runAgent(userContent: string, context: string, opts: Agent
     pendingImages: [],
     commandRuns: 0,
     depth: opts.sub ? 1 : 0,
+    deepThink: !!opts.deepThink && !opts.sub,
+    // delegate：起一个只读子 Agent，只把结论带回来（并发上限在 tools/dispatch.ts）
+    delegate: async (task) => {
+      console.log(`\n🔀 子任务开始：${preview(task.replace(/\s+/g, " "), 120)}`);
+      const r = await runAgent(task, `## 运行环境\n- 项目根：${ctx.root}`, {
+        root: ctx.root, sessionId: ctx.sessionId, model: ctx.model, mode: "ask", sub: true,
+        maxSteps: 20, signal: ctx.signal, jobs: ctx.jobs, extraRoots: ctx.extraRoots,
+      });
+      console.log(`🔀 子任务结束（${r.status}，${r.steps} 步）`);
+      return truncateMiddle(r.status === "done" ? r.text : `[子任务未完成：${r.status}] ${r.text}`, 8000);
+    },
     tools: toolsFor(mode, { extra: mode === "agent" ? opts.mcp?.toolDefs() : undefined, sub: opts.sub, ppt: !!(opts.sub ? undefined : opts.ppt) })
   };
 
@@ -640,7 +490,7 @@ export async function runAgent(userContent: string, context: string, opts: Agent
         if (!POLLING_SET.has(fn)) seen.set(key, n);
 
         const t0 = Date.now();
-        let res = await dispatch(fn, args, ctx);
+        let res = await dispatchTool(fn, args, ctx);
         stats().tool(fn, Date.now() - t0);
         if (WRITE_SET.has(fn) && res.startsWith("已")) {
           writes++;

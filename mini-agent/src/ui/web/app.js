@@ -2,7 +2,8 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const logEl = $("log"), inputEl = $("input"), sendBtn = $("send");
-  const modelEl = $("model"), modeEl = $("mode"), statusEl = $("status");
+  const modelEl = $("model"), statusEl = $("status");
+  const attachBtn = $("attach"), fileInput = $("fileInput"), researchBtn = $("research"), chipsEl = $("attachments");
   const reposEl = $("repos"), hintsEl = $("hints"), resizeEl = $("resize");
   const MAX_NODES = 2500;
   const freshAnsi = () => ({ fg: 0, bg: 0, bold: false, dim: false });
@@ -27,7 +28,7 @@
       el.className = "view";
       el.hidden = id !== active;
       logEl.appendChild(el);
-      v = { id, el, current: null, stream: "", ansi: freshAnsi(), asks: new Map(), media: new Set(), busy: false, state: null, stick: true, scrollTop: 0, draft: "", proc: null };
+      v = { id, el, current: null, stream: "", ansi: freshAnsi(), asks: new Map(), media: new Set(), busy: false, state: null, stick: true, scrollTop: 0, draft: "", files: [], proc: null };
       views.set(id, v);
     }
     return v;
@@ -314,6 +315,12 @@
         const d = document.createElement("div");
         d.className = "msg user";
         d.textContent = ev.text;
+        if (ev.files && ev.files.length) {
+          const fl = document.createElement("div");
+          fl.className = "files";
+          for (const f of ev.files) fl.appendChild(chip({ ...f, state: "ok" }, v.id, false));
+          d.appendChild(fl);
+        }
         add(v, d);
         // 新一轮开始：这条消息顶到可视区顶部，后面的输出继续跟随（只对当前显示的对话生效）
         if (v.id === active) { pendingTop = d; v.stick = true; }
@@ -489,6 +496,7 @@
     } else inputEl.value = "";
     autosize();
     closeHints();
+    renderChips();
     renderSide();
     refreshChrome();
     inputEl.focus();
@@ -554,6 +562,7 @@
     sendBtn.textContent = busy ? "停止" : "发送";
     sendBtn.classList.toggle("danger", busy);
     sendBtn.disabled = !active;
+    attachBtn.disabled = !active;
     inputEl.placeholder = busy ? "任务运行中…（点“停止”中断；可切换到别的对话）" : "输入任务，回车发送，Shift+回车换行；输入 / 查看命令，Tab 补全";
     setStatus(!connected ? "off" : busy ? "busy" : "on");
 
@@ -582,32 +591,106 @@
     add(v, d);
     logEl.scrollTop = logEl.scrollHeight;
   }
-  async function submitText(text) {
+  async function submitText(text, files = []) {
     text = text.trim();
-    if (!text || !active) return false;
+    if ((!text && !files.length) || !active) return false;
     const v = activeView();
     if (v && v.busy) { notice("这个对话上一个任务还在运行，请等它结束或点“中断”。"); return false; }
-    const r = await post("/api/input", { text, chat: active });
+    const r = await post("/api/input", { text, chat: active, deepThink: research, files: files.map((f) => ({ path: f.path, name: f.name })) });
     if (r.status === 409) { notice("这个对话上一个任务还在运行。"); return false; }
-    if (!r.ok) { notice("发送失败：" + r.status); return false; }
+    if (!r.ok) { notice("发送失败：" + ((await r.json().catch(() => ({}))).error || r.status)); return false; }
     return true;
   }
   const history = JSON.parse(sessionStorage.getItem("ma-history") || "[]");
   let histPos = -1;
   async function send() {
     const raw = inputEl.value;
-    if (!raw.trim()) return;
-    const text = raw.trim().startsWith("/") ? raw : modeEl.value + raw;
-    if (await submitText(text)) {
-      history.push(raw);
-      if (history.length > 100) history.shift();
-      sessionStorage.setItem("ma-history", JSON.stringify(history));
+    const v = activeView();
+    const files = v ? v.files : [];
+    if (files.some((f) => f.state === "up")) { notice("文件还在上传，稍等再发送。"); return; }
+    const ready = files.filter((f) => f.state === "ok");
+    if (!raw.trim() && !ready.length) return;
+    // 想只读问答就在开头输入 /ask（见斜杠命令提示）；没有模式下拉框
+    if (await submitText(raw, ready)) {
+      if (raw.trim()) {
+        history.push(raw);
+        if (history.length > 100) history.shift();
+        sessionStorage.setItem("ma-history", JSON.stringify(history));
+      }
       histPos = -1;
       inputEl.value = "";
+      if (v) v.files = [];
+      renderChips();
       autosize();
       closeHints();
     }
   }
+
+  /* ---------- 输入栏下面的按钮：＋ 附件 / 思考研究 ---------- */
+  let research = localStorage.getItem("ma-research") === "1";
+  function paintResearch() { researchBtn.classList.toggle("on", research); researchBtn.setAttribute("aria-pressed", String(research)); }
+  researchBtn.addEventListener("click", () => { research = !research; localStorage.setItem("ma-research", research ? "1" : "0"); paintResearch(); inputEl.focus(); });
+  paintResearch();
+
+  const MAX_FILE_BYTES = 20 * 1024 * 1024, MAX_FILES = 8;
+  const fmtSize = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB");
+  function chip(f, chatId, removable) {
+    const c = document.createElement("span");
+    c.className = "chip" + (f.state === "up" ? " up" : f.state === "err" ? " err" : "");
+    if (f.kind === "image" && f.state !== "err" && f.path) {
+      const img = document.createElement("img");
+      img.src = "/file?chat=" + encodeURIComponent(chatId) + "&p=" + encodeURIComponent(f.path);
+      img.alt = "";
+      c.appendChild(img);
+    }
+    const nm = document.createElement("span");
+    nm.className = "nm"; nm.textContent = f.name; nm.title = f.err || f.path || f.name;
+    c.appendChild(nm);
+    const sz = document.createElement("span");
+    sz.className = "sz"; sz.textContent = f.state === "up" ? "上传中…" : f.state === "err" ? f.err : fmtSize(f.size || 0);
+    c.appendChild(sz);
+    if (removable) {
+      const x = document.createElement("button");
+      x.type = "button"; x.className = "x"; x.textContent = "×"; x.title = "移除"; x.setAttribute("aria-label", "移除 " + f.name);
+      x.addEventListener("click", () => { const v = views.get(chatId); if (v) { v.files = v.files.filter((i) => i !== f); if (v.id === active) renderChips(); } });
+      c.appendChild(x);
+    }
+    return c;
+  }
+  function renderChips() {
+    const v = activeView();
+    chipsEl.textContent = "";
+    chipsEl.hidden = !v || v.files.length === 0;
+    if (v) for (const f of v.files) chipsEl.appendChild(chip(f, v.id, true));
+  }
+  async function addFiles(list) {
+    const v = activeView();
+    if (!v) return;
+    for (const file of list) {
+      const item = { name: file.name || "image.png", size: file.size, state: "up", kind: "", path: "" };
+      if (v.files.length >= MAX_FILES) { notice("一次最多附带 " + MAX_FILES + " 个文件。"); break; }
+      v.files.push(item);
+      if (file.size > MAX_FILE_BYTES) { item.state = "err"; item.err = "超过 20 MB"; continue; }
+      if (file.size === 0) { item.state = "err"; item.err = "文件是空的"; continue; }
+      void upload(v, item, file);
+    }
+    if (v.id === active) renderChips();
+  }
+  async function upload(v, item, file) {
+    try {
+      const r = await fetch("/api/upload?chat=" + encodeURIComponent(v.id) + "&name=" + encodeURIComponent(item.name), {
+        method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { item.state = "err"; item.err = data.error || "上传失败（" + r.status + "）"; }
+      else Object.assign(item, data, { state: "ok" });
+    } catch { item.state = "err"; item.err = "上传失败"; }
+    if (v.id === active) renderChips();
+  }
+  attachBtn.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", () => { const l = [...fileInput.files]; fileInput.value = ""; if (l.length) void addFiles(l); });
+  // 直接粘贴截图/文件也算附件
+  inputEl.addEventListener("paste", (e) => { const l = [...(e.clipboardData?.files ?? [])]; if (l.length) { e.preventDefault(); void addFiles(l); } });
   async function answer(id, text) {
     const r = await post("/api/answer", { id, text });
     if (!r.ok) notice("回答没有送达（提问可能已结束）。");
@@ -629,9 +712,6 @@
   /* ---------- 斜杠命令提示（输入 / 弹出，↑↓ 选择，Tab 补全） ---------- */
   const COMMANDS = [
     { cmd: "/ask", args: "<问题>", desc: "只读问答（不会改文件）" },
-    { cmd: "/fix", args: "<任务>", desc: "修复：先跑验证拿到真实报错，再改" },
-    { cmd: "/edit", args: "<任务>", desc: "编辑：每处改动逐项确认" },
-    { cmd: "/diag", args: "<任务>", desc: "只读诊断，出报告后选择要修的问题" },
     { cmd: "/diff", args: "[print|html|ide|编号]", desc: "查看最近一次任务的改动", opts: () => ["print", "html", "ide", "vim"] },
     { cmd: "/undo", desc: "撤销最近一次任务的所有改动" },
     { cmd: "/plan", desc: "查看计划与笔记" },

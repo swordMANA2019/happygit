@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { searchCode, isNoiseFile, resetSearchLedger } from "../src/tools/search.js";
 import { getFoldTracker, searchKeyOf, SEARCH_OUTPUT_BUDGET } from "../src/tools/util.js";
-import { foldOldToolOutputs } from "../src/context_manager.js";
+import { foldOldToolOutputs } from "../src/native/context_manager.js";
 import { TOOLS } from "../src/llm.js";
 
 /** 造一个临时仓库：files 个文件（分在 4 个目录），每个文件 perFile 行命中，每行约 width 个字符 */

@@ -16,6 +16,9 @@ import { captureConsole } from "./ui/capture.js";
 import { openAppWindow } from "./ui/launch.js";
 import { findCustomIcon, defaultDataDir } from "./ui/icon.js";
 import { ASSETS } from "./ui/web/assets.generated.js";
+import {
+  ATTACH_MAX_BYTES, DEFAULT_ATTACH_TASK, attachmentNote, resolveAttachments, saveAttachment, type Attachment,
+} from "./attachments.js";
 
 /**
  * Web / 桌面界面：一个只监听 127.0.0.1 的本地 HTTP 服务 + 一个静态页面。
@@ -45,7 +48,7 @@ export type ChatInfo = {
 export type UiEvent =
   | { t: "out"; chat?: string; stream: "out" | "err" | "notice"; text: string }
   | { t: "trace"; chat?: string; ev: TraceEvent; ts?: number }
-  | { t: "user"; chat?: string; text: string }
+  | { t: "user"; chat?: string; text: string; files?: Attachment[] }
   | { t: "ask"; chat?: string; id: number; question: string }
   | { t: "askdone"; chat?: string; id: number }
   | { t: "busy"; chat?: string; busy: boolean }
@@ -105,7 +108,7 @@ function inside(root: string, p: string): boolean {
   return q === r || q.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
 }
 
-/** 用第一句"真正的任务"当对话标题；/ask /fix 之类的模式前缀去掉，纯命令（/pwd）不算 */
+/** 用第一句"真正的任务"当对话标题；/ask 前缀（以及仍兼容的旧 /fix /edit /diag）去掉，纯命令（/pwd）不算 */
 export function deriveTitle(text: string): string {
   let t = text.trim();
   const m = /^\/(ask|fix|edit|diag)\s+/i.exec(t);
@@ -282,10 +285,17 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
   const byeHandlers: Array<() => void> = [];
 
   const thoughtLog = new Map<string, string>();
-  async function runInput(chat: Chat, text: string) {
+  /**
+   * 一条用户输入：text 是用户写的原文（界面上显示它和附件，标题也取它）；
+   * 附件说明只拼在交给命令层的那一份后面，deepThink 是“思考研究”按钮的状态，只对这一条生效。
+   */
+  async function runInput(chat: Chat, text: string, extra: { files?: Attachment[]; deepThink?: boolean } = {}) {
     lastActive = chat;
+    const files = extra.files ?? [];
     if (!chat.title) { const t = deriveTitle(text); if (t) chat.title = t; }
-    emitChat(chat, { t: "user", text });
+    emitChat(chat, { t: "user", text, ...(files.length ? { files } : {}) });
+    chat.ses.deepThink = !!extra.deepThink;
+    const input = text + attachmentNote(files);
     setBusy(chat, true);
     try {
       await owner.run(chat, () => uiContext.run({
@@ -300,7 +310,7 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
           emitChat(chat, { t: "trace", ev });
         },
       }, async () => {
-        const r = await exec(chat.ses, chat.watcher, text, chat.env);
+        const r = await exec(chat.ses, chat.watcher, input, chat.env);
         if (r === "exit") { byeSent = true; broadcast({ t: "bye" }); for (const f of byeHandlers) setTimeout(f, 300); }
       }));
     } catch (e: any) {
@@ -330,6 +340,13 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
     res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
     res.end(JSON.stringify(body));
   };
+  /** 读原始请求体（上传文件用）。超过上限的部分丢弃但读完，这样还能正常回 413 */
+  const readRaw = (req: http.IncomingMessage, max: number) => new Promise<Buffer>((resolve, reject) => {
+    let size = 0, over = false; const parts: Buffer[] = [];
+    req.on("data", (c: Buffer) => { size += c.length; if (size > max) over = true; else parts.push(c); });
+    req.on("end", () => (over ? reject(new Error("too large")) : resolve(Buffer.concat(parts))));
+    req.on("error", reject);
+  });
   const readJson = (req: http.IncomingMessage) => new Promise<any>((resolve, reject) => {
     let size = 0; const parts: Buffer[] = [];
     req.on("data", (c: Buffer) => { size += c.length; if (size > MAX_BODY) { reject(new Error("body too large")); req.destroy(); } else parts.push(c); });
@@ -469,13 +486,32 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
 
       if (isPost && url.pathname === "/api/input") {
         const body = await readJson(req);
-        const text = String(body.text ?? "").trim();
+        let text = String(body.text ?? "").trim();
         const c = pick(body.chat);
         if (!c) { json(res, 404, { error: "no such chat" }); return; }
-        if (!text) { json(res, 400, { error: "empty" }); return; }
+        let files: Attachment[];
+        try { files = await resolveAttachments(c.ses.cwd, body.files); } catch (e: any) { json(res, 400, { error: String(e?.message ?? e) }); return; }
+        if (!text && !files.length) { json(res, 400, { error: "empty" }); return; }
+        // 命令（/pwd /model …）不是任务，附件没有地方用：明说，别悄悄丢掉
+        if (files.length && text.startsWith("/") && !/^\/(ask|fix|edit|diag)\s/i.test(text)) { json(res, 400, { error: "命令不能附带文件" }); return; }
+        if (!text) text = DEFAULT_ATTACH_TASK;
         if (c.running) { json(res, 409, { error: "busy" }); return; }
-        void runInput(c, text);
+        void runInput(c, text, { files, deepThink: body.deepThink === true });
         json(res, 202, { ok: true });
+        return;
+      }
+      if (isPost && url.pathname === "/api/upload") {
+        const c = pick(url.searchParams.get("chat"));
+        if (!c) { json(res, 404, { error: "no such chat" }); return; }
+        if (Number(req.headers["content-length"] ?? 0) > ATTACH_MAX_BYTES) {
+          res.writeHead(413, { "content-type": "application/json; charset=utf-8", connection: "close" });
+          res.end(JSON.stringify({ error: `文件超过 ${ATTACH_MAX_BYTES / 1024 / 1024} MB 的上限` }));
+          return;
+        }
+        let data: Buffer;
+        try { data = await readRaw(req, ATTACH_MAX_BYTES); } catch { json(res, 413, { error: `文件超过 ${ATTACH_MAX_BYTES / 1024 / 1024} MB 的上限` }); return; }
+        try { json(res, 200, await saveAttachment(c.ses.cwd, url.searchParams.get("name") ?? "file", data)); }
+        catch (e: any) { json(res, 400, { error: String(e?.message ?? e) }); }
         return;
       }
       if (isPost && url.pathname === "/api/answer") {

@@ -75,7 +75,7 @@ export function pptHostFor(ctx: ToolCtx, opts: { attachImage?: boolean } = {}): 
   };
 }
 
-/** agent.ts 的 dispatch 调用：永不抛异常 */
+/** tools/dispatch.ts 的 dispatchTool 调用：永不抛异常 */
 export async function runPptTool(ctx: ToolCtx, name: string, args: any, opts: { attachImage?: boolean } = {}): Promise<string> {
   if (!ctx.ppt) return "[PowerPoint] 当前环境没有启用 PowerPoint 控制（仅 Windows + 桌面版 PowerPoint；AGENT_PPT=0 会关闭）。";
   return (await callPptTool(pptHostFor(ctx, opts), name, args)) ?? `[未知工具] ${name}`;

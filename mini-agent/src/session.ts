@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { runAgent, type AgentResult } from "./agent.js";
+import { runAgent } from "./native/agent.js";
+import type { AgentResult } from "./type.js";
 import { buildContext } from "./context.js";
-import { runFixTask, type FixOpts, type FixResult } from "./fix.js";
-import { diagnose, type DiagnoseResult } from "./diagnose.js";
+import { RESEARCH_PROMPT } from "./llm.js";
+import { runFixTask, type FixOpts, type FixResult } from "./engine.js";
 import { ensureManifest, invalidateManifest } from "./probe.js";
 import { confirmOps } from "./ui/confirm.js";
 import type { ApproveFn } from "./tools/context.js";
@@ -12,19 +13,18 @@ import type { Workspace } from "./workspace.js";
 import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config.js";
 import {
   type Msg, addNote, BackgroundCompactor, saveConversation, loadConversation, clearConversation,
-} from "./memory.js";
-import { watchFold } from "./foldlog.js";
+} from "./native/memory.js";
+import { watchFold } from "./native/foldlog.js";
 import { buildDiffs, type FileDiff } from "./ui/diffview.js";
 import { JobManager } from "./tools/jobs.js";
 import { McpManager } from "./mcp.js";
 import { PptBridge } from "@mini-agent/ppt-sdk";
 import { pptAvailable } from "./tools/ppt.js";
 import type { ToolCtx } from "./tools/context.js";
-import { CursorBackend, type CursorTurn, type CursorSdkLike } from "./backends/cursor.js";
-import { pptCustomTools } from "./backends/cursor-ppt.js";
+import { CursorBackend, type CursorTurn, type CursorSdkLike } from "./backend/cursor.js";
+import { pptCustomTools } from "./backend/cursor-ppt.js";
 
 const CURSOR_PPT_NOTE = "[PowerPoint 工具] 下面提到的 ppt_read / ppt_edit / ppt_lint / ppt_look / asset_search / ppt_open / ppt_save 是自定义工具：先用 GetMcpTools 查看 server `custom-user-tools`，再用 CallMcpTool 调用它们。不要用 python-pptx 或脚本去生成/修改 pptx。";
-const CURSOR_DIAG_PREFIX = "只做只读诊断，不要修改任何文件（你只有读/搜索类工具，不能运行命令，请通过阅读代码和配置来分析）。找出这个项目里与下面任务相关的问题。输出报告：每个问题一个小节，以 `## <标题>` 开头，写明位置、原因和建议的修法；没有发现问题就直接说明。\n\n任务：";
 
 /** 用户这句话是否在说 PPT/幻灯片：是就启用 PowerPoint 工具 */
 const PPT_HINT = /\b(ppt|pptx|powerpoint|slides?|deck|presentation)\b|幻灯|演示文稿|演示稿|PPT/i;
@@ -65,8 +65,13 @@ export class Session {
   readonly mcp = new McpManager();
   /** PowerPoint 原生控制（常驻 PowerShell COM 桥；用到才启动）。watch 模式和工具共用同一个 */
   readonly ppt = new PptBridge();
-  /** 后端：native = 自己的 ReAct 循环；cursor = 交给 Cursor Agent（见 backends/cursor.ts） */
+  /** 后端：native = 自己的 ReAct 循环；cursor = 交给 Cursor Agent（见 backend/cursor.ts） */
   backend: "native" | "cursor" = BACKEND;
+  /**
+   * “思考研究”开关（界面按钮）：之后的每个回合都强制开启深度思考，并要求模型先查证再下结论。
+   * 由界面在每次发送前设置；终端不用它（默认关闭）。
+   */
+  deepThink = false;
   private cursorBackend: CursorBackend | null = null;
   /** PPT 使用说明是否已经发给了当前的 Cursor 对话（Cursor 自己保存对话，只需发一次） */
   private cursorPptPrimed = false;
@@ -206,7 +211,7 @@ export class Session {
       return runAgent(input, ctx, {
         root: this._cwd, sessionId: this.sessionId, model: this.model, mode: "ask", signal, task: input,
         messages: this.messages, state: this.state, jobs: this.jobs, ppt,
-        extraRoots: this.extraRoots, askExternal: this.askExternalFn(),
+        extraRoots: this.extraRoots, askExternal: this.askExternalFn(), deepThink: this.deepThink,
       });
     });
   }
@@ -220,7 +225,7 @@ export class Session {
       await this.mcp.ensure(this._cwd, this.askUser(signal));
       const ppt = this.pptFor(task);
       const res = await runFixTask(task, this._cwd, {
-        ...opts, signal, sessionId: this.sessionId, model: this.model,
+        deepThink: this.deepThink, ...opts, signal, sessionId: this.sessionId, model: this.model,
         approve: this.approveFn(), approved: this.approved, messages: this.messages, state: this.state,
         jobs: this.jobs, mcp: this.mcp, ppt, extraContext: await this.extraContext(true),
         extraRoots: this.extraRoots, askExternal: this.askExternalFn(),
@@ -236,18 +241,6 @@ export class Session {
       if (!res.rolledBack && res.changedFiles.length) this.lastWorkspace = res.workspace;
       return res;
     });
-  }
-
-  diagnose(task: string): Promise<DiagnoseResult> {
-    if (this.backend === "cursor") {
-      return this.run(async (signal) => {
-        const r = await this.cursorAsk(CURSOR_DIAG_PREFIX + task, signal);
-        return { report: r.text, hasRealErrors: r.status === "done" };
-      });
-    }
-    return this.run((signal) => diagnose(task, this._cwd, {
-      model: this.model, sessionId: this.sessionId, signal, messages: this.messages, state: this.state,
-    }));
   }
 
   async probe(): Promise<void> {
@@ -333,6 +326,11 @@ export class Session {
     return { prompt, customTools: pptCustomTools(makeCtx, { readOnly }) };
   }
 
+  /** Cursor Agent 的思考由它自己决定，这里只能把“思考研究”的工作方式写在任务前面 */
+  private withResearch(prompt: string): string {
+    return this.deepThink ? `${RESEARCH_PROMPT}\n\n---\n${prompt}` : prompt;
+  }
+
   private cursorSummary(t: CursorTurn): string {
     const secs = (t.durationMs / 1000).toFixed(1);
     return `Cursor Agent ${normalizeCursorModel(this.model)} | ${secs}s | ${t.toolCalls} 次工具调用`;
@@ -341,7 +339,7 @@ export class Session {
   /** 自主执行回合：Cursor Agent 自己改文件、自己验证；这里只负责把改动登记进检查点（/undo /diff） */
   private async cursorFix(task: string, signal: AbortSignal): Promise<FixResult> {
     const { prompt, customTools } = this.cursorPptSetup(task, false, signal);
-    const t = await this.cursor.run({ root: this._cwd, model: this.model, mode: "agent", prompt, signal, customTools });
+    const t = await this.cursor.run({ root: this._cwd, model: this.model, mode: "agent", prompt: this.withResearch(prompt), signal, customTools });
     const changed = await t.workspace.changedFiles();
     const warnings: string[] = [];
     if (!t.tracking.complete) warnings.push("项目目录太大，改动统计可能不完整（/undo、/diff 只覆盖统计到的文件）。");
@@ -362,7 +360,7 @@ export class Session {
   /** 只读回合：Cursor Agent 只拿到读类工具；万一检测到文件被改，如实告知 */
   private async cursorAsk(task: string, signal: AbortSignal): Promise<AgentResult> {
     const { prompt, customTools } = this.cursorPptSetup(task, true, signal);
-    const t = await this.cursor.run({ root: this._cwd, model: this.model, mode: "ask", prompt, signal, customTools });
+    const t = await this.cursor.run({ root: this._cwd, model: this.model, mode: "ask", prompt: this.withResearch(prompt), signal, customTools });
     const changed = await t.workspace.changedFiles();
     let text = t.status === "error" ? `[Cursor 出错] ${t.error ?? "未知错误"}` : t.text;
     if (changed.length || t.tracking.unrecoverable.length) {

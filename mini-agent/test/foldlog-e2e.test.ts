@@ -69,7 +69,7 @@ test("agent loop: the fold log line names the step where the model first receive
     script.push({ content: "读完了" });
     const res = await uiContext.run(
       { say: () => {}, trace: (e) => events.push(e), debug: (t) => lines.push(t) },
-      () => ses.fix("依次读 f0..f10", { autoRetry: true, requireConfirm: false, deferBaseline: true }),
+      () => ses.fix("依次读 f0..f10", { autoRetry: true }),
     );
     assert.equal(res.answer?.includes("读完了"), true);
     assert.equal(seen.length, 12, "11 tool rounds + the final answer");
@@ -103,7 +103,7 @@ test("agent loop: with AGENT_FOLD_LOG off (the default) history is folded the sa
     script.push({ content: "读完了" });
     await uiContext.run(
       { say: () => {}, trace: () => {}, debug: (t) => lines.push(t) },
-      () => ses.fix("依次读 f0..f10", { autoRetry: true, requireConfirm: false, deferBaseline: true }),
+      () => ses.fix("依次读 f0..f10", { autoRetry: true }),
     );
     assert.equal(seen.length, 12);
     const firstTool = seen[11].filter((m) => m.role === "tool")[0].content as string;

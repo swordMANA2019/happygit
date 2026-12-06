@@ -49,6 +49,10 @@ export type ToolCtx = {
   commandRuns: number;
   /** 子 Agent 深度：>0 时不能再 delegate；输出静默 */
   depth: number;
+  /** “思考研究”：这次任务的每个模型请求都强制开启深度思考（子 Agent 不继承） */
+  deepThink?: boolean;
+  /** delegate 的执行者：由创建 ctx 的一方提供（runAgent 里就是起一个只读子 Agent）；没提供则 delegate 不可用 */
+  delegate?: (task: string) => Promise<string>;
   /**
    * 第一次真正写文件之前调用（文件此刻仍是原样）。返回的文本会附在这次写入的结果后面回给模型。
    * 用来把"修改前基线验证"延后到确实要改代码时才做：纯问答/分析的对话不会白跑一遍测试。

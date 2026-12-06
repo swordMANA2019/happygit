@@ -8,15 +8,23 @@ mini-agent/
     ├── session.ts      # 会话：目录 + 模型 + 历史 + 撤销点 + 授权（无模块级全局，可并存多个）
     ├── config.ts       # 配置与常量（没有工作目录：目录属于 Session，启动时取 cwd，运行中 /cd 切换）
     ├── llm.ts          # 模型客户端 + 工具 schema + 分模式的系统提示词
-    ├── agent.ts        # ReAct 主循环：thought → action → observation
-    ├── fix.ts          # 验证闭环：基线 → 修改 → 验证 → 评审 → 重试/回滚
+    ├── type.ts         # 多引擎公共契约（只有类型）：AgentStatus / AgentResult / AgentOpts
+    ├── native/         # 引擎 1：自研 ReAct 循环
+    │   ├── agent.ts    #   runAgent：thought → action → observation
+    │   ├── context_manager.ts # 历史折叠（旧工具输出 / 写文件参数 / 预算压缩），只有 native 用
+    │   ├── foldlog.ts  #   折叠调试日志（AGENT_FOLD_LOG=1）
+    │   └── memory.ts   #   会话记忆：连续 messages、悬空 tool_call 修复、LLM 摘要压缩、落盘/恢复
+    ├── workflow/       # 引擎 2：LangGraph 工作流（agent / graph / tools / subagent / prompt / config）
+    ├── backend/        # 引擎 3：外部 Agent 后端（cursor.ts / cursor-ppt.ts / tracker.ts，目前是 Cursor）
+    │                   #   分层规则：引擎之间互不 import；基础设施（其余 src 文件）不 import 引擎；
+    │                   #   只有 session.ts / engine.ts 选择并调用引擎（test/architecture.test.ts 守着）
+    ├── engine.ts       # 验证闭环（原 fix.ts）：基线 → 修改 → 验证 → 评审 → 重试/回滚
     ├── workspace.ts    # 检查点：文件级 journal（不依赖 git）、diff、回滚；git 仅作只读信息
     ├── guard.ts        # 路径防护：越界 / symlink 逃逸 / 受保护目录 / 凭据文件 / 候选纠错
     ├── policy.ts       # 写操作风险评分与放行策略（allow / ask / deny）
     ├── errors.ts       # 失败分类：env（环境）/ timeout / code（代码）；LLM 错误分类
     ├── probe.ts        # 探测语言与可用验证器（结果缓存在 .agent/manifest.json）
     ├── critic.ts       # LLM 评审（只有否决权）
-    ├── memory.ts       # 会话记忆：连续 messages、悬空 tool_call 修复、LLM 摘要压缩、落盘/恢复
     ├── taskstate.ts    # 任务状态：计划 + 工作笔记（update_plan / save_notes），每步注入系统提示，不受历史压缩影响
     ├── stats.ts        # 耗时统计：阶段 / 模型调用 / 工具耗时，任务结束打印
     ├── ui/diffview.ts  # 高亮 diff：数据（hunk + 行内变化）/ 摘要 / 终端打印 / HTML / IDE 打开
@@ -25,11 +33,12 @@ mini-agent/
     ├── mcp.ts          # MCP 客户端（stdio JSON-RPC），工具超过 20 个时改用 mcp_search_tools + mcp_call
     ├── runtime.ts      # 运行环境探测（Python 等），供技能占位符 {python} 使用
     ├── snapshot.ts     # 目录快照：发现脚本产出的文件（pptx/xlsx/图片等），不在检查点里也能被验证和汇报
-    ├── diagnose.ts     # 只读诊断（/diag）
+    ├── attachments.ts  # 聊天框 ＋ 按钮的附件：存进 .agent/attachments/、校验、写给 agent 的读取说明
     ├── context.ts      # 运行环境 / 验证器 / 项目规则（AGENTS.md 等）
     ├── ui/confirm.ts   # 变更确认 UI（统一走 Session 的 prompter，只有一个 readline）
     └── tools/
-        ├── ctx.ts      # ToolCtx：每次工具调用携带 root / workspace / 审批函数
+        ├── context.ts  # ToolCtx：每次工具调用携带 root / workspace / 审批函数
+        ├── dispatch.ts # dispatchTool：按名字执行一次工具调用（任何持有 ToolCtx 的组件都能用）
         ├── fs.ts       # read / write / edit / delete / list（每次写入：resolve → policy → journal → 写）
         ├── search.ts   # 代码搜索（跳过凭据文件）
         ├── jobs.ts     # 长任务：前台等待 → 超时不杀而转后台 job；job_output / stop_job / list_jobs
@@ -39,10 +48,11 @@ mini-agent/
 架构：
 ┌─ CLI (index.ts) ─────────────────────────────────────────────────┐
 │  没有意图路由器：用户选模式，模型自己理解请求                     │
-│   默认 ──→ runFixTask(deferBaseline)  模型自判回答/分析/修改；    │
-│            改了文件才进验证闭环，没改就只是一次问答               │
+│   默认 ──→ runFixTask             模型自判回答/分析/修改；        │
+│            改了文件才进验证闭环，没改就只是一次问答；             │
+│            任务描述带报错/失败 → 开始前先跑验证，报错原文当证据   │
 │   /ask ──→ runAgent(mode:"ask")   只读工具集，写工具根本不可见    │
-│   /fix /edit /diag                用户显式指定的流程              │
+│   只有这两种模式；诊断是内置技能 skills/diagnose                  │
 │   所有回合共用 Session.messages（连续对话，见 memory.ts）         │
 │   /undo ──→ 按 journal 精确还原上一次任务改过的文件               │
 └───────────────────────┬──────────────────────────────────────────┘
@@ -53,7 +63,7 @@ mini-agent/
 │     "命令存在但失败"=好验证器，"命令不存在/超时"=不可用）          │
 └───────────────────────┬──────────────────────────────────────────┘
 ┌───────────────────────▼──────────────────────────────────────────┐
-│  ② 闭环 fix.ts                                                    │
+│  ② 闭环 engine.ts                                                 │
 │   0. 探测环境（git 可有可无）；基线验证：剔除跑不起来的验证器，    │
 │      真实报错原文作为第一轮证据                                    │
 │   loop ≤ maxRetries（同一会话持续，不重建上下文）:                 │
@@ -63,7 +73,7 @@ mini-agent/
 │   结果：fixed / unverified / no_change / failed(回滚) / aborted    │
 └───────────────────────┬──────────────────────────────────────────┘
 ┌───────────────────────▼──────────────────────────────────────────┐
-│  ③ 执行层 agent.ts（ReAct）                                       │
+│  ③ 执行层 native/agent.ts（ReAct）                                │
 │   LLM 重试+退避+上下文压缩 / 参数校验 / 重复检测 / 可中断          │
 │   写操作：guard 解析路径 → policy 评估 → 必要时用户确认 → journal  │
 └──────────────────────────────────────────────────────────────────┘
@@ -186,7 +196,7 @@ Cursor 后端（可选：AGENT_BACKEND=cursor）：
 - 分工：Cursor Agent 自己读/写/搜索/跑命令/验证；mini-agent 负责
   · 终端交互、Ctrl+C 中断（会取消 Cursor 的运行）、/resume（沿用上次的 Cursor 对话）、/reset、/cd；
   · 改动追踪：任务前备份、任务后比对，所以 /undo、/diff 和"改动文件"列表照常可用（>512KB 的大文件、被忽略的目录如 node_modules/dist 例外：只会提示，不能还原）；
-  · /ask、/diag：只读——创建 Cursor agent 时只给读类工具（白名单；若 SDK 拒绝某个名字，用 AGENT_CURSOR_ASK_TOOLS=read,grep,glob,ls,mcp 覆盖），并在事后检查文件是否被动过；
+  · /ask：只读——创建 Cursor agent 时只给读类工具（白名单；若 SDK 拒绝某个名字，用 AGENT_CURSOR_ASK_TOOLS=read,grep,glob,ls,mcp 覆盖），并在事后检查文件是否被动过；
   · PowerPoint：/ppt、/watch ppt 照常；对话里提到 PPT 时，ppt_* 工具以 SDK 的 customTools 形式提供给 Cursor Agent（ppt_look 的渲染图直接作为图片结果返回，或走 AGENT_VISION_MODEL）。
 - 不适用（后端换了，这些由 Cursor 自己负责）：mini-agent 的路径防护 / 风险确认 / 自动验证与自测 / 评审 / 技能(.agent/skills) / MCP 配置 / 后台任务 / /plan / /probe。
   Cursor Agent 默认加载项目里的规则与技能：AGENT_CURSOR_SETTINGS=project（默认）| user,project | all | none。
@@ -200,12 +210,15 @@ Cursor 后端（可选：AGENT_BACKEND=cursor）：
 - 界面 vs 后端日志：聊天区只显示用户可见结果（助手回答、改动摘要、确认卡片…）和可折叠的 ReAct 过程（思考 / 动作 / 观察）；`console.*` 的运行日志（`[llm]`、`[probe]`、验证进度等）不进界面，写入 `~/.mini-agent/logs/backend-<对话id>.log`；ReAct 另有一份 `react-<对话id>.log`。
 - ReAct 过程的显示方式（仿 Cursor）：一个回合只有一个默认折叠的“过程”块，收起时是一行实时状态（“思考中… / read_file src/a.ts”）加用时，结束后变成“已处理 · 思考 N · 工具 M”。展开后是时间线：思考是一段在原地流式增长的文字（后端把模型的逐字增量按约 80ms 合并成批、同一思考共用一个 id，界面直接往同一个节点追加，不会一个词一条记录）；每个工具调用一行（图标 + 名称 + 关键参数，运行中转圈，完成 ✓ / ✗），点开看完整参数与返回。刷新页面时，回放缓冲里同一思考的增量已合并为一条。
 - 侧边栏宽度：标题栏与侧栏之间的竖条可拖动调整（宽度记在浏览器 localStorage）。
-- 模型按对话选：底部 **下拉框**（不可手输）列出环境里配置过的全部模型（`AGENT_MODEL`、`AGENT_CURSOR_MODEL`、`AGENT_MODELS` 逗号分隔；能不能连上用时再报错）；选模型只影响当前对话。新对话继承当前模型。
+- 输入框下面一排按钮，从左到右：**＋**（附件）→ **思考研究** → **模型下拉框**。没有“模式”下拉框：默认就是 Agent，只想问答（不改文件）就在开头输入 `/ask `。
+  · **＋ 附件**：选文件/图片（也可以直接粘贴截图），每次最多 8 个、每个 ≤20MB。文件存进当前项目的 `.agent/attachments/`，发送时在你的话后面附一段说明，agent 会先读完再回答（图片用 view_image，docx/pptx/xlsx/pdf 用 read_document，文本用 read_file）。没写字只发文件时默认请求“分析这些文件”。命令（/pwd 等）不能带附件。`.agent/attachments/` 不会自动清理。
+  · **思考研究**（开关，记在浏览器里，对之后每条消息生效）：强制模型开启深度思考（GLM 等适配过的模型改请求参数；接口不认时自动退回普通参数），不设思考字数上限；并在系统提示里要求“拆子问题 → 读原文交叉验证 → 引用 文件:行号 → 区分已验证与推测”。更慢也更费 token。Cursor 后端无法控制思考，只会把这段工作方式写在任务前面。
+- 模型按对话选：下拉框（不可手输）列出环境里配置过的全部模型（`AGENT_MODEL`、`AGENT_CURSOR_MODEL`、`AGENT_MODELS` 逗号分隔；能不能连上用时再报错）；选模型只影响当前对话。新对话继承当前模型。
 - 命令都在输入框里：输入 / 弹出命令提示（带用法和说明），↑↓ 选择，Tab 补全，Enter 确认；`/model `、`/diff `、`/mcp `、`/ppt `、`/watch ` 后面还会提示可选参数。没有额外的命令按钮栏。
 - 窗口标题固定 **Mini Agent**（不含仓库名）；任务运行中 **发送** 按钮会变成 **停止**（中断当前对话）。
 - 应用图标：默认是内置的 icon.svg。想换成自己的图，把一张 icon.png（也支持 .svg .ico .jpg .webp，≤2MB）放到以下任一位置，刷新窗口即可：环境变量 AGENT_UI_ICON 指向的文件 > 可执行文件所在目录 > ~/.mini-agent/。窗口标题栏/任务栏图标取自这张图。要连 .exe 文件本身的图标也换掉：放一个 assets/icon.ico，再 npm run build:exe（Windows 目标自动带上 --windows-icon）。
 - 其它功能：流式输出、确认变更的按钮、内嵌 diff 查看器（/diff）、输出里出现的项目内图片/音频/视频路径会内嵌预览（支持 Range，可拖动进度）、中断；刷新页面会回放所有对话。
-- 与终端共用同一套命令实现（src/commands.ts），/ask /fix /edit /diag /undo /resume /ppt /watch … 行为一致。
+- 与终端共用同一套命令实现（src/commands.ts），/ask /undo /resume /ppt /watch … 行为一致（旧的 /fix /edit /diag 仍可输入：去掉前缀当普通任务执行，并提示一次）。
 - 安全：只监听回环地址；每次启动随机令牌 → HttpOnly + SameSite=Strict cookie；校验 Host（防 DNS rebinding）和 POST 的 Origin；/file 只提供项目目录内的媒体/图片/PDF（防目录穿越与符号链接逃逸，不提供源码和 .env）。
 - 打包：node scripts/build-exe.mjs [bun-windows-x64 bun-linux-x64 bun-darwin-arm64 bun-darwin-x64]（npm run build:exe）。输出 release/<target>/mini-agent（界面版；Windows 上另有 mini-agent-cli.exe 控制台版）；bun 可交叉编译；Windows 目标附带 ppt-bridge.ps1（放在可执行文件同目录）。Windows 版已实机验证；macOS/Linux 目标只确认能编译，未在对应系统上运行验证。
 - 以后换原生外壳（Tauri / webview）：页面和服务协议不变，外壳只需要打开同一个地址。

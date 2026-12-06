@@ -5,7 +5,7 @@ import { PptWatcher, formatApplyResult } from "@mini-agent/ppt-sdk";
 import { pptAvailable, pptErr } from "./tools/ppt.js";
 import { Session } from "./session.js";
 import { say, sayWithLog } from "./trace.js";
-import type { FixResult, FixOpts } from "./fix.js";
+import type { FixResult } from "./engine.js";
 import {
   buildDiffs, renderSummary, renderFileDiff, pickDiffs, writeHtml, openExternal, openInIde, type FileDiff,
 } from "./ui/diffview.js";
@@ -13,12 +13,16 @@ import { runDiffViewer, openInVim } from "./ui/diffviewer.js";
 
 /**
  * 没有"意图路由器"：不再由一个分类器（LLM 或关键字）先替用户决定这句话是问答还是修改。
- * 和 Cursor 一样，由用户选模式、由模型自己理解请求：
- *   默认（Agent） —— 完整工具集，模型自己判断是回答、分析还是改代码；改了文件才进验证闭环
+ * 和 Cursor 一样，由用户选模式、由模型自己理解请求，只有两种：
+ *   默认（Agent） —— 完整工具集，模型自己判断是回答、分析还是改代码；改了文件才进验证闭环；
+ *                   任务描述里带报错/失败之类的信号时，先跑一遍验证把真实报错交给模型（见 engine.ts 的 FAILURE_HINT）
  *   /ask         —— 只读工具集，写工具根本不可见
- *   /fix /edit /diag —— 用户显式指定的流程
+ * 原来的 /fix /edit /diag 已并入默认模式（见 RETIRED）；诊断成了内置技能 skills/diagnose。
  */
-type Branch = "agent" | "ask" | "fix" | "edit" | "diag";
+type Branch = "agent" | "ask";
+
+/** 已并入默认模式的旧命令：去掉前缀、当普通任务执行，并告诉用户一次 */
+const RETIRED = /^\/(fix|edit|diag)\s+/i;
 
 /**
  * 命令层与"界面"之间唯一的差异点。终端（REPL）不需要提供任何东西；Web 界面提供 showDiffs，
@@ -33,9 +37,9 @@ export type CommandEnv = {
 export function printBanner(ses: Session) {
   console.log(`Mini Agent | 模型：${ses.model} | 目录：${ses.cwd} | session：${ses.sessionId}`);
   if (BACKEND === "cursor") {
-    console.log(`      后端：Cursor Agent（任务交给 Cursor 执行；${process.env.CURSOR_API_KEY ? "已设置 CURSOR_API_KEY" : "⚠ 未设置 CURSOR_API_KEY"}）。/ask /diag /undo /diff /ppt 可用；/plan /jobs /skills /mcp /probe 不适用。`);
+    console.log(`      后端：Cursor Agent（任务交给 Cursor 执行；${process.env.CURSOR_API_KEY ? "已设置 CURSOR_API_KEY" : "⚠ 未设置 CURSOR_API_KEY"}）。/ask /undo /diff /ppt 可用；/plan /jobs /skills /mcp /probe 不适用。`);
   }
-  console.log("直接输入即可（Agent 模式：自行判断回答或修改）。命令：/ask <问题> 只读问答 | /fix <任务> | /edit <任务> | /diag <任务> | /undo | /diff [编号|html|ide] 高亮查看改动");
+  console.log("直接输入即可（Agent 模式：自行判断回答或修改）。命令：/ask <问题> 只读问答 | /undo | /diff [编号|html|ide] 高亮查看改动");
   console.log("      /plan 计划与笔记 | /jobs 后台任务 | /skills 技能 | /mcp [reload] 外部工具 | /resume 恢复上次对话 | /reset 清空对话 | /probe | /context | /cd <目录> | /pwd | /model <名> | /exit   （任务运行中 Ctrl+C 可中断）");
   if (pptAvailable()) console.log("      PowerPoint：直接说“把这页的标题放大/插一朵花”即可操作你正打开的 PPT | /ppt 状态 | /ppt review 评审当前页 | /watch ppt [off] 实时建议 | /apply [编号] 执行自动修复");
 }
@@ -94,25 +98,6 @@ function describe(res: FixResult): string {
         ? `${answer}\n❌ 任务失败，所有改动已回滚到修改前状态`
         : `${answer}\n❌ 任务失败${res.changedFiles.length ? "，改动已按配置保留" : ""}${files}`;
   }
-}
-
-/** 打印诊断报告，并让用户选择要修哪几条 */
-async function askWhichToFix(ses: Session, report: string): Promise<string | null> {
-  say(`\n${report}`);
-  while (true) {
-    const ans = ((await ses.prompter?.ask("\n要修复哪些？编号(如 1,3) / y 全部 / n 放弃：")) ?? "n").trim().toLowerCase();
-    if (ans === "n" || ans === "no" || ans === "") return null;
-    if (ans === "y" || ans === "yes") return "__all__";
-    if (/^\d[\d,\s]*$/.test(ans)) return ans;
-    say("无法识别，请输入编号、y 或 n。");
-  }
-}
-
-function pickIssues(report: string, spec: string): string {
-  const blocks = report.split(/^##\s+/m).filter((b) => b.trim());
-  if (blocks.length === 0) return report;
-  const nums = spec.split(/[,，\s]+/).map((s) => parseInt(s, 10)).filter((n) => !Number.isNaN(n));
-  return nums.map((n) => blocks[n - 1]).filter(Boolean).join("\n## ") || report;
 }
 
 async function appendAudit(ses: Session, record: Record<string, unknown>) {
@@ -177,12 +162,20 @@ async function handleDiff(ses: Session, arg: string, env: CommandEnv = {}): Prom
 export async function handle(ses: Session, input: string): Promise<void> {
   let forced: Branch | null = null;
   let body = input;
-  if (input.startsWith("/fix ")) { forced = "fix"; body = input.slice(5).trim(); }
-  else if (input.startsWith("/edit ")) { forced = "edit"; body = input.slice(6).trim(); }
-  else if (input.startsWith("/ask ")) { forced = "ask"; body = input.slice(5).trim(); }
-  else if (input.startsWith("/diag ")) { forced = "diag"; body = input.slice(6).trim(); }
+  const retired = RETIRED.exec(input);
+  if (input.startsWith("/ask ")) { forced = "ask"; body = input.slice(5).trim(); }
+  else if (retired) {
+    const cmd = retired[1].toLowerCase();
+    body = input.slice(retired[0].length).trim();
+    if (cmd === "diag") {
+      say("[提示] /diag 已改为内置技能：直接说“诊断一下……”即可。这次按“使用 diagnose 技能”处理。");
+      body = `请使用 diagnose 技能做只读诊断：${body}`;
+    } else {
+      say(`[提示] /${cmd} 已并入默认模式：直接描述任务即可（描述里有报错/失败时会先跑验证拿真实报错；只想问答请用 /ask）。`);
+    }
+  }
 
-  // 没有路由：显式命令走对应流程，其余一律交给 Agent 自己理解
+  // 没有路由：/ask 走只读，其余一律交给 Agent 自己理解
   const branch: Branch = forced ?? "agent";
   console.error(`[mode] ${branch}`);
 
@@ -193,26 +186,10 @@ export async function handle(ses: Session, input: string): Promise<void> {
     return;
   }
 
-  /* ---- diag：用户显式要求 → 只读诊断 → 出报告 → 等人选 ---- */
-  if (branch === "diag") {
-    if (!ses.prompter) { say("诊断模式需要交互确认，请在交互终端中使用。"); return; }
-    console.error("[diag] 只读诊断中…");
-    const { report } = await ses.diagnose(body);
-    const which = await askWhichToFix(ses, report);
-    if (!which) { say("已取消，未做任何修改。"); return; }
-    // 报告已经在对话里了，这里只需说明用户的选择
-    body = `请修复诊断报告中的这些问题：\n${which === "__all__" ? report : pickIssues(report, which)}`;
-  }
-
-  /* ---- agent / edit / fix：模型自己判断；改了文件才进验证闭环 ----
-   *  /fix：用户声明有故障 → 先跑基线验证，把真实报错作为证据
-   *  其余：基线延后到第一次写文件前，纯问答不会白跑测试 */
-  const opts: FixOpts = {
-    autoRetry: branch !== "edit",
-    requireConfirm: branch === "edit",
-    deferBaseline: branch !== "fix",
-  };
-  const res = await ses.fix(body, opts);
+  /* ---- agent：模型自己判断；改了文件才进验证闭环 ----
+   *  基线验证的时机由任务描述决定（engine.ts 的 wantsUpfrontBaseline）：
+   *  描述里有报错/失败 → 开始前先跑，真实报错作为证据；否则延后到第一次写文件前，纯问答不会白跑测试 */
+  const res = await ses.fix(body);
   sayWithLog(describe(res), res.log);
   if (res.changedFiles.length && !res.rolledBack) {
     const summary = renderSummary(buildDiffs(await res.workspace.changes()));

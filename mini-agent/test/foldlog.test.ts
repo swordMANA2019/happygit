@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { watchFold } from "../src/foldlog.js";
-import { foldOldToolOutputs, compactMessages } from "../src/context_manager.js";
+import { watchFold } from "../src/native/foldlog.js";
+import { foldOldToolOutputs, compactMessages } from "../src/native/context_manager.js";
 import { uiContext, debugTrace } from "../src/trace.js";
 
 process.env.AGENT_FOLD_LOG = "1";   // 默认关闭；这个文件里的测试需要开启（专门测开关的那条会自己改写再还原）

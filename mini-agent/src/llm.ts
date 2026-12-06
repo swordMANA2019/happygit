@@ -293,8 +293,20 @@ const AGENT = `${COMMON}
 - 改完必须验证（第 16 条）：跑编译/测试/lint，报错就继续修；确实无法验证时照常完成修改，并如实说明"未验证"。
 - 最终回复按第 17 条的结构。`;
 
-export function buildSystemPrompt(mode: AgentMode): string {
-  return mode === "ask" ? ASK : AGENT;
+/**
+ * “思考研究”（界面按钮）开启时追加的工作方式。不提具体工具名：native 引擎拼进系统提示，
+ * Cursor 后端（工具集不同）拼在任务前面，两边共用同一段。
+ */
+export const RESEARCH_PROMPT = `【思考研究已开启】用户希望你把问题想透、查实之后再回答，而不是快速给个大概：
+1. 先把问题拆成需要弄清楚的子问题；子问题超过 3 个就先列计划，边查边更新。
+2. 结论必须有依据：读相关代码/文档的原文，用搜索交叉验证，不凭印象或命名猜测；回答里引用 文件:行号 或原文片段。
+3. 有多种可能的原因或方案时逐一核对，说明为什么排除或选择，不要只讲第一个想到的。
+4. 最终回复明确区分“已验证的事实”和“推测/尚未验证”；证据互相矛盾时如实指出。
+可以为此多调用工具、多花一些步数，但不要重复读取同一内容。`;
+
+export function buildSystemPrompt(mode: AgentMode, deepThink = false): string {
+  const base = mode === "ask" ? ASK : AGENT;
+  return deepThink ? `${base}\n\n${RESEARCH_PROMPT}` : base;
 }
 
 /** 兼容旧引用 */

@@ -175,11 +175,28 @@ details.tool .tbody pre[hidden], details.tool .tbody pre:empty { display: none; 
 .media .cap { color: var(--dim); font: calc(12px * var(--ui-scale)) var(--mono); margin-top: 3px; }
 
 /* ---------- 输入栏 ---------- */
-footer { display: flex; gap: 6px; padding: 10px 14px; background: var(--panel); border-top: 1px solid var(--line); align-items: flex-end; position: relative; flex-wrap: wrap; }
-textarea { flex: 1 1 140px; min-width: 80px; resize: none; max-height: 200px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font: calc(14px * var(--ui-scale))/1.4 inherit; font-family: inherit; }
-footer select.mode { flex: none; width: auto; max-width: 4.8em; min-width: 0; padding: 0 4px; font-size: calc(12px * var(--ui-scale)); text-overflow: ellipsis; overflow: hidden; }
-footer select.model { flex: none; width: auto; max-width: 9.5em; min-width: 5.5em; padding: 0 4px; font: calc(11px * var(--ui-scale)) var(--mono); }
-footer button, footer select { height: 36px; }
+footer { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px; background: var(--panel); border-top: 1px solid var(--line); position: relative; }
+.input-row { display: flex; gap: 6px; align-items: flex-end; }
+.toolbar { display: flex; gap: 6px; align-items: center; }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; }
+.attachments[hidden] { display: none; }
+.chip { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: calc(12px * var(--ui-scale)); }
+.chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 3px; flex: none; }
+.chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .sz { color: var(--dim); flex: none; }
+.chip .x { flex: none; padding: 0 2px; border: 0; background: transparent; color: var(--dim); cursor: pointer; line-height: 1; }
+.chip .x:hover { color: var(--bad); }
+.chip.up { opacity: .6; }
+.chip.err { border-color: var(--bad); color: var(--bad); }
+.msg .files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.msg .files .chip { background: color-mix(in srgb, var(--bg) 40%, transparent); }
+textarea { flex: 1 1 140px; min-width: 0; resize: none; max-height: 200px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font: calc(14px * var(--ui-scale))/1.4 inherit; font-family: inherit; }
+footer select.model { flex: none; width: auto; max-width: 14em; min-width: 5.5em; padding: 0 4px; font: calc(11px * var(--ui-scale)) var(--mono); }
+.input-row button { height: 36px; }
+.toolbar button, .toolbar select { height: 28px; }
+.tool-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 0 10px; font-size: calc(12px * var(--ui-scale)); }
+.tool-btn.plus { width: 28px; padding: 0; }
+.tool-btn.toggle.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 footer #send { flex: none; min-width: 3.2em; }
 footer #send.danger { border-color: var(--danger-border); color: var(--bad); background: var(--danger-bg); }
 input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }

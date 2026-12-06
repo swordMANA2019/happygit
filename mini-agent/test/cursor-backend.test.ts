@@ -16,9 +16,9 @@ delete process.env.AGENT_CURSOR_SETTINGS;
 delete process.env.AGENT_CURSOR_SANDBOX;
 process.env.CURSOR_API_KEY = "cursor_test_key";
 
-const { CursorBackend, READ_ONLY_TOOLS, briefArgs } = await import("../src/backends/cursor.js");
-const { captureBaseline, recordChanges, TRACK_LIMITS } = await import("../src/backends/tracker.js");
-const { pptCustomTools } = await import("../src/backends/cursor-ppt.js");
+const { CursorBackend, READ_ONLY_TOOLS, briefArgs } = await import("../src/backend/cursor.js");
+const { captureBaseline, recordChanges, TRACK_LIMITS } = await import("../src/backend/tracker.js");
+const { pptCustomTools } = await import("../src/backend/cursor-ppt.js");
 const { uiContext } = await import("../src/trace.js");
 const { Workspace } = await import("../src/workspace.js");
 const { Session } = await import("../src/session.js");
@@ -309,7 +309,7 @@ test("backend: startup / send failures are thrown with an actionable hint; run f
 });
 
 test("muteSdkLogs: drops SDK INFO lines during a turn, keeps WARN/ERROR and normal output, and restores stdout afterwards", async () => {
-  const { muteSdkLogs } = await import("../src/backends/cursor.js");
+  const { muteSdkLogs } = await import("../src/backend/cursor.js");
   const seen: string[] = [];
   const realOut = process.stdout.write;
   const realErr = process.stderr.write;
@@ -343,7 +343,7 @@ test("muteSdkLogs: drops SDK INFO lines during a turn, keeps WARN/ERROR and norm
 });
 
 test("backend: a missing @cursor/sdk gives an install hint", async () => {
-  const { loadCursorSdk } = await import("../src/backends/cursor.js");
+  const { loadCursorSdk } = await import("../src/backend/cursor.js");
   // 这个仓库里装了 SDK：只验证加载成功并带有 Agent.create / resume
   const sdk = await loadCursorSdk();
   assert.equal(typeof sdk.Agent.create, "function");
@@ -455,13 +455,21 @@ test("session.ask: a Cursor error is reported as llm_error text", async () => {
   } finally { s.restore(); }
 });
 
-test("session.diagnose: read-only analysis; the report keeps the '## ' sections /diag expects", async () => {
-  const s = newSession({ result: { status: "finished", result: "## Bug 1\nlocation...\n## Bug 2\nlocation..." } });
+test("session.deepThink (思考研究): Cursor gets the research brief in front of the task, in ask and agent turns; off = the task untouched", async () => {
+  const s = newSession({ result: { status: "finished", result: "ok" } });
   try {
-    const d = await s.ses.diagnose("why does login fail");
-    assert.match(d.report, /^## Bug 1/);
-    assert.match(s.f.calls.send[0].prompt, /只做只读诊断.*why does login fail/s);
-    assert.deepEqual(s.f.calls.create[0].tools, READ_ONLY_TOOLS);
+    await s.ses.ask("plain question");
+    assert.equal(s.f.calls.send[0].prompt, "plain question", "off: the prompt is exactly the task");
+
+    s.ses.deepThink = true;
+    await s.ses.ask("explain a.ts");
+    assert.match(s.f.calls.send[1].prompt, /^【思考研究已开启】.*---\nexplain a\.ts$/s);
+    await s.ses.fix("fix a.ts");
+    assert.match(s.f.calls.send[2].prompt, /^【思考研究已开启】.*---\nfix a\.ts$/s);
+
+    s.ses.deepThink = false;
+    await s.ses.ask("again");
+    assert.equal(s.f.calls.send[3].prompt, "again");
   } finally { s.restore(); }
 });
 

@@ -64,7 +64,7 @@ before(async () => {
 
 after(() => { server.close(); fs.rmSync(root, { recursive: true, force: true }); });
 
-const OPTS = { autoRetry: true, requireConfirm: false, deferBaseline: true } as const;
+const OPTS = { autoRetry: true } as const;
 
 test("the model is shown the project skill (name + one-line description) and the use_skill tool, in /ask and agent mode", async () => {
   const ses = new Session(root, "qwen-plus", null);

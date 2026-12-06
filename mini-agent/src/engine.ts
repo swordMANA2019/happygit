@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import path from "node:path";
-import { runAgent } from "./agent.js";
+import { runAgent } from "./native/agent.js";
 import { buildContext } from "./context.js";
 import crypto from "node:crypto";
 import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS } from "./config.js";
@@ -52,7 +52,7 @@ export async function runVerify(root: string, cmd: string, signal?: AbortSignal)
 const DOCS_ONLY = /^(?:[^\n]*\.(?:md|txt|rst)\n?)+$/i;
 
 /**
- * 黑盒自测的指令。关键约束：必须真正运行命令、必须有失败/边界场景、结论行格式固定（fix.ts 会解析并核对"是否真的跑过命令"）。
+ * 黑盒自测的指令。关键约束：必须真正运行命令、必须有失败/边界场景、结论行格式固定（engine.ts 会解析并核对"是否真的跑过命令"）。
  * 方法细节在 blackbox-testing 技能里（含假 OpenAI 服务），这里只放"一定要做到"的部分。
  */
 const SELFTEST_PROMPT = `【黑盒自测】这个项目没有可用的自动验证器，所以请你亲自验证刚才的改动——像测试工程师一样，把它当黑盒来测。
@@ -83,9 +83,16 @@ const outputOf = (v: VerifyResult) => digest(`${v.stderr}\n${v.stdout}`.trim(), 
  * 主流程
  * ========================================================================= */
 
+/**
+ * 任务描述里带“故障信号”（报错 / 失败 / 崩溃 / 贴了异常名……）：值得在模型动手前先跑一遍验证，
+ * 把真实报错当作证据交给它（原来的 /fix 干的事，现在由任务描述自动触发，不再需要用户选模式）。
+ * 宁可多跑一次验证（“加个错误处理”也会命中），也不要漏掉用户明确描述了故障的情况。
+ */
+export const FAILURE_HINT = /失败|报错|出错|错误|异常|崩溃|不通过|跑不起来|无法运行|不工作|没反应|bug|traceback|exception|error|crash|fail|broken|not working/i;
+export const wantsUpfrontBaseline = (task: string): boolean => FAILURE_HINT.test(task);
+
 export type FixOpts = {
   autoRetry?: boolean;
-  requireConfirm?: boolean;
   signal?: AbortSignal;
   /** 失败时也保留 Agent 的改动（默认回滚）。也可用环境变量 AGENT_KEEP_ON_FAIL=1 */
   keepOnFail?: boolean;
@@ -108,11 +115,14 @@ export type FixOpts = {
   /** 计划与笔记（由 Session 持有，跨回合保留） */
   state?: TaskState;
   /**
-   * 延后基线验证：不在开始前跑测试，而是等模型第一次真正要写文件时才跑（此时文件仍是原样）。
-   * 用于"统一入口"：用户的话可能只是提问/分析，此时不应白跑一遍测试；一旦要改代码，基线证据照样拿到。
-   * 不开启则和以前一样：先跑基线、证据放进第一轮 prompt（/fix 用）。
+   * 基线验证什么时候跑：
+   *   默认：延后到模型第一次真正要写文件之前（此时文件仍是原样）——用户的话可能只是提问/分析，不该白跑一遍测试；
+   *   upfrontBaseline=true，或不传且任务描述带故障信号（wantsUpfrontBaseline）：模型开始前就跑，真实报错放进第一轮 prompt。
+   * 两种情况下流程都一样：没改文件的回合是问答（no_change），不进验证 / 评审。
    */
-  deferBaseline?: boolean;
+  upfrontBaseline?: boolean;
+  /** 思考研究：见 type.ts 的 AgentOpts.deepThink */
+  deepThink?: boolean;
   /** 后台任务管理器 / 外部工具（MCP）/ 技能清单等：由 Session 持有并传入 */
   jobs?: JobManager;
   mcp?: McpManager;
@@ -259,7 +269,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
     const convo: Msg[] = opts.messages ?? [];
 
     let prompt = task;
-    if (!opts.deferBaseline) {
+    if (opts.upfrontBaseline ?? wantsUpfrontBaseline(task)) {
       const evidence = await runBaseline();
       if (signal?.aborted) return finish("aborted");
       prompt += evidence
@@ -267,14 +277,13 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
         : cmds.length > 0 ? "\n\n（修改前验证命令全部通过。）" : "";
     }
 
-    const beforeWrite = opts.deferBaseline
-      ? async () => {
-          if (baselineDone) return;
-          const evidence = await runBaseline();
-          if (evidence) return `[修改前基线验证——以下失败在你动手之前就存在，请据此判断是否与本任务有关]${evidence}`;
-          if (cmds.length > 0) return "[修改前基线验证：全部通过]";
-        }
-      : undefined;
+    // 基线已经在开始前跑过就什么都不做；否则在第一次写文件前补跑
+    const beforeWrite = async () => {
+      if (baselineDone) return;
+      const evidence = await runBaseline();
+      if (evidence) return `[修改前基线验证——以下失败在你动手之前就存在，请据此判断是否与本任务有关]${evidence}`;
+      if (cmds.length > 0) return "[修改前基线验证：全部通过]";
+    };
 
     let lastFp = "";
     let lastSig = "";
@@ -289,7 +298,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
         root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo,
         task, approve: opts.approve, approved, beforeWrite, state: opts.state,
         jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,
-        extraRoots: opts.extraRoots, askExternal: opts.askExternal,
+        extraRoots: opts.extraRoots, askExternal: opts.askExternal, deepThink: opts.deepThink,
       });
       if (r.text) lastAnswer = r.text;
       const roundLog: string[] = [`--- attempt ${attempt} ---`, `agent: [${r.status}] steps=${r.steps} tools=${r.toolCalls} | ${r.text.slice(0, 200).replace(/\s+/g, " ")}`];
@@ -306,12 +315,12 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
       produced = producedFiles(snapBefore, await snapshotTree(root), changedNow);
 
       /* -- 统一入口下的纯问答/分析回合：没改/没产出任何文件就不需要验证，答案本身就是结果 -- */
-      if (opts.deferBaseline && changedNow.length === 0 && produced.length === 0) {
+      if (changedNow.length === 0 && produced.length === 0) {
         return finish("no_change");
       }
       /* -- 本回合只是在 PowerPoint 里操作（改动是实时的，不在项目文件里；ppt_save 另存的 .pptx 也只是交付物）：
        *    没有代码可验证，也不需要黑盒自测——质量由 ppt_lint / ppt_look 把关。项目文件真的被改了才走下面的验证 -- */
-      if (opts.deferBaseline && (r.pptEdits ?? 0) > 0 && changedNow.length === 0) {
+      if ((r.pptEdits ?? 0) > 0 && changedNow.length === 0) {
         return finish("no_change");
       }
 
@@ -323,10 +332,10 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
       /* -- 统一入口下没改任何文件、也没有技能验证器要跑：这是一次问答/查看回合，不进验证/评审/"未验证"流程。
        *    （snapshot 里的"产出文件"可能只是上一回合起的后台训练还在写日志/checkpoint、或 __pycache__，
        *      不能因此把一句提问当成"已完成修改但未能验证"）。产出文件仍会随结果展示。 -- */
-      if (opts.deferBaseline && changedNow.length === 0 && dyn.length === 0) {
+      if (changedNow.length === 0 && dyn.length === 0) {
         return finish("no_change");
       }
-      const toRun = changedNow.length > 0 || !opts.deferBaseline ? [...cmds, ...dyn] : dyn;
+      const toRun = changedNow.length > 0 ? [...cmds, ...dyn] : dyn;
 
       /* -- 验证：只有 kind=code 的失败才算"代码没改对" -- */
       let failed: VerifyResult | null = null;

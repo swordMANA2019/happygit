@@ -7,12 +7,13 @@ import { buildSystemPrompt } from "./prompt.js";
 import { MAX_STEPS } from "./config.js";
 import { delegateTool } from "./subagent.js";
 import { emitTrace, type TraceEvent } from "../trace.js";
+import type { AgentStatus as CoreStatus, AgentResult as CoreResult } from "../type.js";
 
-export type AgentStatus = "done" | "stuck" | "aborted" | "llm_error" | "max_steps" | "interrupted" | "rate_limited";
-export type AgentResult = {
-  status: AgentStatus; text: string; messages: any[]; steps: number; toolCalls: number;
-  commandRuns: number; evidence: { runs: number; lastOk: boolean | null; lastCmd: string };
-  workspace: any; pptEdits: number; durationMs: number; interruptPayload?: any;
+/** 在公共契约（../type.ts）上扩展：多了"等待用户确认 / 被限流"两种状态，以及耗时、中断载荷、深度思考标记 */
+export type AgentStatus = CoreStatus | "interrupted" | "rate_limited";
+export type AgentResult = Omit<CoreResult, "status" | "messages" | "workspace"> & {
+  status: AgentStatus; messages: any[]; workspace: any;
+  durationMs: number; interruptPayload?: any;
   deepThink: boolean;
 };
 

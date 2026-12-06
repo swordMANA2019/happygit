@@ -44,16 +44,19 @@
 
   <footer>
     <div id="hints" class="hints" hidden></div>
-    <select id="mode" class="mode" title="模式">
-      <option value="">Agent</option>
-      <option value="/ask ">Ask</option>
-      <option value="/fix ">Fix</option>
-      <option value="/edit ">Edit</option>
-      <option value="/diag ">Diag</option>
-    </select>
-    <select id="model" class="model" title="这个对话使用的模型"></select>
-    <textarea id="input" rows="1" placeholder="输入任务，回车发送，Shift+回车换行；输入 / 查看命令，Tab 补全" autofocus></textarea>
-    <button id="send" type="button">发送</button>
+    <div id="attachments" class="attachments" hidden></div>
+    <div class="input-row">
+      <textarea id="input" rows="1" placeholder="输入任务，回车发送，Shift+回车换行；输入 / 查看命令，Tab 补全" autofocus></textarea>
+      <button id="send" type="button">发送</button>
+    </div>
+    <div class="toolbar">
+      <button id="attach" type="button" class="tool-btn plus" title="添加文件或图片，agent 会读取并分析" aria-label="添加文件或图片">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <input id="fileInput" type="file" multiple hidden>
+      <button id="research" type="button" class="tool-btn toggle" aria-pressed="false" title="思考研究：开启后强制模型深度思考，并要求先查证再下结论（更慢、更费 token）">思考研究</button>
+      <select id="model" class="model" title="这个对话使用的模型"></select>
+    </div>
   </footer>
 </section>
 </div>

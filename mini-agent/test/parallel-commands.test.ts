@@ -39,7 +39,7 @@ const server = http.createServer((req, res) => {
 });
 
 let root = "";
-let runAgent: typeof import("../src/agent.js").runAgent;
+let runAgent: typeof import("../src/native/agent.js").runAgent;
 
 before(async () => {
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -54,7 +54,7 @@ before(async () => {
     "const [, , id, ms, code] = process.argv;\n" +
     "fs.appendFileSync('log.txt', 's' + id + '\\n');\n" +
     "setTimeout(() => { fs.appendFileSync('log.txt', 'e' + id + '\\n'); console.log('out-' + id); process.exit(Number(code || 0)); }, Number(ms));\n");
-  ({ runAgent } = await import("../src/agent.js"));
+  ({ runAgent } = await import("../src/native/agent.js"));
 });
 
 after(() => { server.close(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -121,4 +121,20 @@ test("verification evidence of a concurrent batch is order-independent: any fail
   const failLast = await run([cmd("A", 100), cmd("B", 800, 1)]);
   assert.deepEqual([failLast.r.evidence.runs, failLast.r.evidence.lastOk], [2, false]);
   assert.match(failLast.r.evidence.lastCmd, /t\.js B/);
+});
+
+test("delegate through runAgent still works after dispatch moved to tools/dispatch.ts: a read-only sub-agent runs and only its conclusion comes back", async () => {
+  seen.length = 0;
+  script.length = 0;
+  script.push(
+    { tools: [{ name: "delegate", args: { task: "读 t.js 并总结" } }] },   // 主 Agent 请求
+    { content: "子结论：t.js 写日志" },                                       // 子 Agent 请求（顺序到达）
+    { content: "已汇总" },                                                    // 主 Agent 的最终回答
+  );
+  const r = await runAgent("让子 Agent 去看 t.js", "", { root, sessionId: "t", model: "qwen-plus", mode: "agent", maxSteps: 4 });
+  assert.equal(r.status, "done");
+  assert.equal(seen.length, 3, "main, sub-agent, main");
+  assert.ok(!seen[1].some((m) => m.role === "user" && String(m.content).includes("让子 Agent 去看 t.js")), "the sub-agent does not see the main conversation");
+  const toolMsg = seen[2].filter((m) => m.role === "tool").at(-1);
+  assert.equal(toolMsg.content, "子结论：t.js 写日志");
 });

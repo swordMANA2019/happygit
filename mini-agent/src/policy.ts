@@ -62,7 +62,7 @@ export type Decision = { verdict: Verdict; why: string };
 /**
  * deny  路径本身不合法（越界/受保护/不存在）——直接把原因还给模型让它改路径，不打扰用户
  * ask   破坏性或高风险——需要人确认
- * allow 其余自动放行（用户已通过 /fix 等命令授权 Agent 修改代码）
+ * allow 其余自动放行（默认的 Agent 模式就是授权它修改代码；只读的 /ask 根本没有写工具）
  */
 export function decide(op: FileOp, approved?: ReadonlySet<string>): Decision {
   const s = op.resolved.status;
