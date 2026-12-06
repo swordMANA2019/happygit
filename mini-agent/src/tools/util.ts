@@ -1,5 +1,7 @@
 import type { ToolCtx } from "./context.js";
 import type { Msg } from "../util.js";
+import { enclosingSymbol } from "./outline.js";
+import { includePatterns } from "./glob.js";
 
 export const OMITTED_TAG_PREFIX = "<omitted ";
 // ============================================================================
@@ -222,6 +224,13 @@ export class SearchHitCollector {
 
     for (const [relPath, hits] of this.groupByFile().entries()) {
       const total = this.contentCounts.get(relPath) ?? hits.length;
+      // 命中所在的函数/类/选择器：模型不用为了"这行属于哪个函数"再去读文件
+      const ext = relPath.slice(relPath.lastIndexOf(".") + 1).toLowerCase();
+      const labelAt = new Map<number, string>();
+      for (const h of hits) {
+        const s = tier === "paths" || tier === "files" ? null : enclosingSymbol(h.lines, h.lineIdx, ext);
+        if (s) labelAt.set(h.lineIdx, `  [in ${s}]`);
+      }
       if (tier === "paths") {
         rows.push(`📄 ${relPath} (${total} 处)`);
         continue;
@@ -233,7 +242,7 @@ export class SearchHitCollector {
       }
       if (tier === 0) {
         rows.push(`📄 ${relPath} (${total} 处匹配):`);
-        for (const h of hits) rows.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 160)}`);
+        for (const h of hits) rows.push(`  ${h.lineIdx + 1}: ${h.lines[h.lineIdx].trim().slice(0, 160)}${labelAt.get(h.lineIdx) ?? ""}`);
         rows.push(...hiddenNote(relPath));
         continue;
       }
@@ -257,7 +266,7 @@ export class SearchHitCollector {
       for (const [s, e] of windows) {
         for (let i = s; i <= e; i++) {
           const marker = hitSet.has(i) ? ">" : " ";
-          rows.push(`${marker} ${i + 1}: ${hits[0].lines[i].slice(0, 180)}`);
+          rows.push(`${marker} ${i + 1}: ${hits[0].lines[i].slice(0, 180)}${hitSet.has(i) ? labelAt.get(i) ?? "" : ""}`);
         }
         if (windows.length > 1) rows.push("  ---");
       }
@@ -468,10 +477,16 @@ export function recordFileDelete(ctx: ToolCtx, relPath: string): void {
   getFoldTracker(ctx).fileMemories.delete(relPath);
 }
 
-/** search_code 一次调用的标识（折叠历史时用它找回结构化命中）：主关键字 + 备选关键字 + 子路径 */
-export function searchKeyOf(query: unknown, queries: unknown, subPath: unknown): string {
+/** include / regex 参数的标识（没用就是空串）：同样的关键字换了过滤条件就是另一次搜索 */
+export function searchOptTag(include: unknown, regex: unknown): string {
+  const inc = includePatterns(include).join(",");
+  return `${regex === true ? "re" : ""}${inc ? `@${inc}` : ""}`;
+}
+
+/** search_code 一次调用的标识（折叠历史时用它找回结构化命中）：主关键字 + 备选关键字 + 子路径 + include/regex */
+export function searchKeyOf(query: unknown, queries: unknown, subPath: unknown, optTag = ""): string {
   const all = [query, ...(Array.isArray(queries) ? queries : [])].filter((x) => typeof x === "string");
-  return `${all.join("|")}::${typeof subPath === "string" ? subPath : ""}`;
+  return `${all.join("|")}::${typeof subPath === "string" ? subPath : ""}${optTag ? `::${optTag}` : ""}`;
 }
 
 export function recordSearchCollector(
@@ -479,10 +494,11 @@ export function recordSearchCollector(
   query: string,
   queries: unknown,
   subPath: string | undefined,
-  collector: SearchHitCollector
+  collector: SearchHitCollector,
+  optTag = ""
 ): void {
   const label = [query, ...(Array.isArray(queries) ? queries : [])].filter((x) => typeof x === "string").join(" | ");
-  getFoldTracker(ctx).searchCollectors.set(searchKeyOf(query, queries, subPath), { collector, query: label, subPath });
+  getFoldTracker(ctx).searchCollectors.set(searchKeyOf(query, queries, subPath, optTag), { collector, query: label, subPath });
 }
 
 /** Helper to map tool_call_id -> { name, filePath } from assistant messages */
@@ -506,7 +522,7 @@ export function getOrBuildCallMeta(messages: Msg[], tracker?: FoldStateTracker):
           if (name === "read_file") {
             filePath = args.path ?? args.file_path ?? args.p;
           } else if (name === "search_code") {
-            searchKey = searchKeyOf(args.query ?? "", args.queries, args.sub_path);
+            searchKey = searchKeyOf(args.query ?? "", args.queries, args.sub_path, searchOptTag(args.include, args.regex));
           }
         } catch { /* ignore malformed JSON */ }
       }

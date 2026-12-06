@@ -7,6 +7,7 @@ import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS } from "./config.js
 import type { ApproveFn } from "./tools/context.js";
 import { ensureManifest, type Manifest } from "./probe.js";
 import { runCritic, shouldSkipCritic } from "./critic.js";
+import { classifyCommand, changeRisk } from "./checks.js";
 import { execCommand } from "./tools/shell.js";
 import { Workspace, gitInfo, untrackedSideEffects } from "./workspace.js";
 import { stripAnsi, truncateMiddle, fmtSecs, withHeartbeat } from "./util.js";
@@ -48,30 +49,34 @@ export async function runVerify(root: string, cmd: string, signal?: AbortSignal)
   return { ok: r.ok, stdout: r.stdout, stderr: r.stderr, cmd, kind: r.kind, reason: r.reason, code: r.code };
 }
 
-/** 只改了文档类文件：不需要自测 */
-const DOCS_ONLY = /^(?:[^\n]*\.(?:md|txt|rst)\n?)+$/i;
+/** 行为验证最多给模型几步：够写一个最小复现并跑完；复杂场景说明"未验证"比烧 15 步更有价值 */
+const VERIFY_TURN_STEPS = 8;
 
 /**
- * 黑盒自测的指令。关键约束：必须真正运行命令、必须有失败/边界场景、结论行格式固定（engine.ts 会解析并核对"是否真的跑过命令"）。
- * 方法细节在 blackbox-testing 技能里（含假 OpenAI 服务），这里只放"一定要做到"的部分。
+ * 行为验证的指令（原来 15 步的"黑盒自测"）。触发条件：改动不是低风险，而且还没有任何"行为性"证据
+ * （验证器只有 tsc / lint / build，或没有验证器）。关键约束：检查必须"改动若有错就会失败"、必须真正运行、
+ * 结论行格式固定；engine 会核对"这一轮是否真的跑过行为性命令"（tsc / lint 不算）。方法细节在 blackbox-testing 技能里。
  */
-const SELFTEST_PROMPT = `【黑盒自测】这个项目没有可用的自动验证器，所以请你亲自验证刚才的改动——像测试工程师一样，把它当黑盒来测。
+const VERIFY_PROMPT = `【行为验证】静态检查（tsc / lint / build）只能证明"能编译、风格对"，证明不了逻辑对。现在请用一个"改动若有错就会失败"的检查，亲眼确认刚才的改动：
 
-1. 先 use_skill("blackbox-testing") 阅读方法（已读过可跳过）。
-2. 先想"怎样才能亲眼看到它出问题/不出问题"，再设计 2~4 个场景：至少 1 个正常路径 + 1 个失败/边界路径。缺什么条件就自己临时搭——涉及外部服务（HTTP / LLM 接口 / 数据库）就自己写个小桩服务按需要的方式表现；训练、长任务用最小数据 + 最少步数跑通一遍。每个场景先写下"期望看到什么"。
-3. 测试脚本、假数据只放在 .agent/scratch/ 下；不要为了让测试通过而改项目代码里的判断/阈值/异常处理。
-4. 用 run_command 真正运行（服务/长命令用 background=true，用完 stop_job）。把实际输出和期望对照。互相独立的场景在【同一轮】一起发出多条 run_command（会并发执行），不要一轮一条。
-5. 发现缺陷：修复项目代码并重跑同一场景。
-6. 你的最后一条回复就是给用户的【最终报告】，按这个结构（每节简短，要点式）：
+1. 先用一句话写下：这次改动让什么【可观察的行为】变了？
+2. 选最便宜、且错了就会失败的一种，真正用 run_command 跑：
+   · 项目已有测试覆盖这块逻辑 → 只跑相关的那几个，不跑全量；
+   · 没有 → 写一个最小的复现/回归脚本（期望值先写下来再运行；项目有测试框架就写成测试文件，否则放 .agent/scratch/）；
+   · 必须依赖外部服务（HTTP / LLM 接口 / 数据库）才临时搭几十行的桩服务（见 blackbox-testing 技能）；不要为小改动搭大环境；
+   · 界面改动：能用无头浏览器截图/导出 DOM 就用（见 frontend-debug 技能）；做不到就写 SKIPPED 并说明。
+   1~2 个能说明问题的场景（含一个失败/边界路径更好），不要走过场地凑 4 个。互相独立的检查在【同一轮】发出多条 run_command（会并发执行）。
+3. 发现缺陷：修复项目代码并重跑同一检查；不要为了通过而改测试、阈值、异常处理。
+4. 你的最后一条回复就是给用户的【最终报告】，按这个结构（每节简短，要点式）：
    ## 原因   —— 问题/需求的根因，一两句
    ## 改动   —— 改了哪些文件、各做了什么
-   ## 验证   —— 每个场景一行：场景 → 命令 → 实际结果 → 结论；哪些没法测以及原因
+   ## 验证   —— 静态检查与行为验证分开写：检查 → 命令 → 实际结果 → 结论；哪些没法测以及原因
    ## 注意事项 —— 局限、假设、需要用户决定或手动处理的事、后续建议
-7. 报告的最后一行必须是下面三种之一（不要加别的字）：
+5. 报告的最后一行必须是下面三种之一（不要加别的字）：
    SELFTEST: PASS
    SELFTEST: FAIL（一句话原因）
    SELFTEST: SKIPPED（无法测试的原因）
-没有真正运行过命令就不允许写 PASS——系统会核对你实际执行的命令数。`;
+只有"这一轮真的运行了行为性命令且最后一次成功"才允许写 PASS——tsc / lint / build / cat / grep 不算，系统会核对。`;
 
 function digest(text: string, max = ERROR_DIGEST): string {
   return truncateMiddle(stripAnsi(text), max);
@@ -133,9 +138,9 @@ export type FixOpts = {
 };
 
 /**
- * fixed       验证器全部通过（且评审没有否决）
- * selftested  没有自动验证器，但模型做了黑盒自测（真正运行过命令）并通过——证据在回答里，强度低于 fixed
- * unverified  改动已完成，但没有可用验证器（环境问题），自测也没做成/没被采信——如实标注，不假装通过
+ * fixed       验证器全部通过（且评审没有否决），其中至少一个是"行为性"的（跑测试/脚本）；低风险改动（文档/样式/纯注释）通过静态检查也算
+ * selftested  没有行为性验证器，但模型自己运行了行为性命令（测试/复现脚本）并成功——证据在回答里，强度低于 fixed
+ * unverified  改动已完成，但没有行为性证据（没有验证器 / 只有 tsc、lint 这类静态检查，行为验证没做成/没被采信）——如实标注，不假装通过
  * no_change   模型没有做任何文件改动（无需修改 / 无法修改）
  * failed      多轮后仍未通过；已回滚（除非 keepOnFail）
  * aborted     用户中断；改动保留，可用 /undo 撤销
@@ -337,18 +342,28 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
       }
       const toRun = changedNow.length > 0 ? [...cmds, ...dyn] : dyn;
 
+      /* -- 改动风险 + 评审：评审只依赖 diff，不依赖验证结果，所以和验证器【并行】跑（验证失败就丢弃它的结论）。
+       *    预计会进入行为验证（没有行为性验证器、改动又不是低风险）时不开评审——那一轮有真实运行的证据，评审只是多等一次模型调用 -- */
+      const diff = await ws.diff();
+      const risk = changeRisk(changedNow, diff);
+      const hasBehavioralVerifier = toRun.some((c) => classifyCommand(c) === "behavioral");
+      const criticEligible = !shouldSkipCritic(diff) && (hasBehavioralVerifier || risk === "low" || !selfTestEnabled);
+      const tCritic = Date.now();
+      const criticP = criticEligible ? runCritic({ task, rubric: manifest.rubric ?? "", diff, lastShellOutput: "" }, model) : null;
+
       /* -- 验证：只有 kind=code 的失败才算"代码没改对" -- */
       let failed: VerifyResult | null = null;
       let passedCount = 0;
+      let behavioralPassed = 0;
       let lastOutput = "";
-      stats().enter("验证");
+      stats().enter("验证");   // 评审与验证并行，用时一并记在"验证"里
       const vResults = await Promise.all(toRun.map((cmd) => runVerify(root, cmd, signal)));   // 并发：总用时 = 最慢的一个
       for (const v of vResults) {
         const cmd = v.cmd;
         const line = `[${v.ok ? "PASS" : v.kind === "code" ? "FAIL" : "INCONCLUSIVE"}] ${v.cmd}${v.ok ? "" : `（${v.reason}）`}`;
         roundLogs.push(`${line}\n${v.ok ? "" : digest(`${v.stderr}\n${v.stdout}`.trim(), 2000)}`.trimEnd());
         lastOutput = `${v.stderr}\n${v.stdout}`;
-        if (v.ok) { passedCount++; continue; }
+        if (v.ok) { passedCount++; if (classifyCommand(cmd) === "behavioral") behavioralPassed++; continue; }
         if (v.kind === "code") { failed = v; break; }
         // 验证器在本轮突然跑不起来了（超时 / 被删 / 环境变化）：既不能算过也不能算错
         warnings.push(`验证器本轮不可用：${v.cmd}（${v.reason}）`);
@@ -378,15 +393,12 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
       }
 
       /* -- LLM 评审：只有否决权，不能单方面放行 -- */
-      // 没有任何验证器通过、且会进入黑盒自测时，评审先不做：自测有真实运行的证据，评审只是再多等一次模型调用
-      const diff = await ws.diff();
-      const selfTestWillRun = passedCount === 0 && selfTestEnabled && changedNow.length > 0 && !DOCS_ONLY.test(changedNow.join("\n"));
-      if (!selfTestWillRun && !shouldSkipCritic(diff)) {
+      // 还没有任何"行为性"证据（验证器只有 tsc / lint / build，或没有验证器）、改动又不是低风险：要追加行为验证
+      const selfTestWillRun = behavioralPassed === 0 && selfTestEnabled && changedNow.length > 0 && risk === "normal";
+      if (criticP && !selfTestWillRun) {
         stats().enter("评审");
-        console.log(`\n🧐 评审改动中…`);
-        const tc = Date.now();
-        const c = await withHeartbeat("评审改动", () => runCritic({ task, rubric: manifest.rubric ?? "", diff, lastShellOutput: lastOutput }, model));
-        console.log(`${c.pass ? "✅ 评审通过" : c.fatal ? "❌ 评审否决" : "⚠️  评审有保留意见"}（用时 ${fmtSecs(Date.now() - tc)}）`);
+        const c = await withHeartbeat("评审改动", () => criticP);
+        console.log(`${c.pass ? "✅ 评审通过" : c.fatal ? "❌ 评审否决" : "⚠️  评审有保留意见"}（与验证并行，共用时 ${fmtSecs(Date.now() - tCritic)}）`);
         roundLogs.push(`[critic] ${c.pass ? "PASS" : "FAIL"} score=${c.score} fatal=${c.fatal}\n${c.detail.slice(0, 600)}`);
         if (!c.pass && c.fatal) {
           lastFailure = `评审否决：${c.detail}`;
@@ -395,21 +407,22 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
         }
       }
 
-      /* -- 没有任何自动验证器通过：不能就此宣布"完成"。让模型亲自黑盒自测（真的跑起来看），并用硬证据约束它 -- */
+      /* -- 没有行为性证据：不能就此宣布"完成"。让模型亲自做一个"错了就会失败"的检查，并用硬证据约束它 -- */
       if (selfTestWillRun) {
-        // 快速通道：模型在最后一次改动【之后】自己已经真正运行过有意义的命令（不是 cat/ls），且最后一条成功——
-        // 并且它的最终回复里已有"验证"一节（规则 17）。再开一整轮自测只是把同样的事重做一遍。
-        if (r.status === "done" && r.evidence.runs > 0 && r.evidence.lastOk === true && /验证/.test(r.text)) {
-          const cmdShown = r.evidence.lastCmd.length > 100 ? `${r.evidence.lastCmd.slice(0, 100)} …` : r.evidence.lastCmd;
-          console.log(`\n✅ 模型在改完之后已自行运行验证（${r.evidence.runs} 条命令，最后一条成功），跳过单独的自测轮`);
-          roundLogs.push(`[selftest] 快速通道：改动后模型自己运行了 ${r.evidence.runs} 条命令，最后一条成功：${r.evidence.lastCmd.slice(0, 200)}`);
-          warnings.push(`验证依据：改完文件后模型自己运行了 \`${cmdShown}\` 并成功（没有单独的自测轮；证据强度取决于该命令是否真的覆盖了改动，请看回复里的“验证”一节）`);
+        // 快速通道：模型在最后一次改动【之后】自己已经真正运行过行为性命令（测试 / 脚本 / 程序；tsc、lint、cat、grep 不算），
+        // 且最后一条成功——并且它的最终回复里已有"验证"一节（规则 17）。再开一整轮只是把同样的事重做一遍。
+        const ev = r.evidence;
+        if (r.status === "done" && (ev.behavioralRuns ?? 0) > 0 && ev.behavioralOk === true && /验证/.test(r.text)) {
+          const cmdShown = ev.lastCmd.length > 100 ? `${ev.lastCmd.slice(0, 100)} …` : ev.lastCmd;
+          console.log(`\n✅ 模型在改完之后已自行运行行为验证（${ev.behavioralRuns} 条，最后一条成功），跳过单独的验证轮`);
+          roundLogs.push(`[selftest] 快速通道：改动后模型自己运行了 ${ev.behavioralRuns} 条行为性命令，最后一条成功：${ev.lastCmd.slice(0, 200)}`);
+          warnings.push(`验证依据：改完文件后模型自己运行了行为性命令（最后一条 \`${cmdShown}\`）并成功（没有单独的验证轮；证据强度取决于该命令是否真的覆盖了改动，请看回复里的“验证”一节）`);
           return finish("selftested");
         }
         stats().enter("自测");
-        console.log(`\n🧪 没有可用的自动验证器，进入黑盒自测（模型自己设计场景并真正运行）…`);
-        const st = await runAgent(SELFTEST_PROMPT, ctx, {
-          root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo, maxSteps: 15,
+        console.log(`\n🧪 ${passedCount > 0 ? "验证器只有静态检查" : "没有可用的自动验证器"}，进入行为验证（模型自己设计检查并真正运行，最多 ${VERIFY_TURN_STEPS} 步）…`);
+        const st = await runAgent(VERIFY_PROMPT, ctx, {
+          root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo, maxSteps: VERIFY_TURN_STEPS,
           task, approve: opts.approve, approved, state: opts.state,
           jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,
           extraRoots: opts.extraRoots, askExternal: opts.askExternal,
@@ -420,35 +433,41 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
         const last = verdictMatches[verdictMatches.length - 1];
         const verdict = last?.[1].toUpperCase() ?? "NONE";
         const why = (last?.[2] ?? "").replace(/^[\s:：（(-]+|[)）\s]+$/g, "");
-        roundLogs.push(`[selftest] ${verdict} commands=${st.commandRuns} status=${st.status}${why ? ` | ${why}` : ""}`);
+        const stBehavioral = st.evidence.behavioralRuns ?? 0;
+        roundLogs.push(`[selftest] ${verdict} behavioral=${stBehavioral} commands=${st.commandRuns} status=${st.status}${why ? ` | ${why}` : ""}`);
 
         if (st.status === "aborted") return finish("aborted", "用户中断，已保留当前改动（可 /undo 撤销）");
-        if (st.status === "llm_error") { warnings.push(`黑盒自测没有完成：${st.text}`); return finish("unverified"); }
+        if (st.status === "llm_error") { warnings.push(`行为验证没有完成：${st.text}`); return finish("unverified"); }
 
         if (verdict === "PASS") {
-          // 防止"没跑就说通过"：自测必须真的执行过命令
-          if (st.commandRuns === 0) {
-            warnings.push("模型声称黑盒自测通过，但本轮没有执行任何命令，不予采信（结果标记为未验证）");
-            console.log("⚠️  自测结论不予采信：模型没有真正运行任何命令");
+          // 防止"没跑就说通过"：必须在最后一次改动之后真的运行过行为性命令且最后一条成功（tsc / lint / build 不算）
+          if (stBehavioral === 0 || st.evidence.behavioralOk !== true) {
+            warnings.push(`模型声称行为验证通过，但最后一次改动之后没有成功运行过行为性命令（只有静态检查或没有命令，共执行 ${st.commandRuns} 条），不予采信（结果标记为未验证）`);
+            console.log("⚠️  验证结论不予采信：没有成功运行过行为性命令");
             return finish("unverified");
           }
-          console.log(`✅ 黑盒自测通过（实际执行了 ${st.commandRuns} 条命令）`);
+          console.log(`✅ 行为验证通过（实际运行了 ${stBehavioral} 条行为性命令）`);
           return finish("selftested");
         }
         if (verdict === "FAIL") {
-          console.log(`❌ 黑盒自测发现问题${why ? `：${why}` : ""}`);
-          lastFailure = `黑盒自测发现问题：${why || st.text.slice(-600)}`;
+          console.log(`❌ 行为验证发现问题${why ? `：${why}` : ""}`);
+          lastFailure = `行为验证发现问题：${why || st.text.slice(-600)}`;
           if (attempt < maxRetries()) {
-            prompt = `黑盒自测发现了问题（见上文的测试输出）。请修复项目代码——不要改测试去迁就它——然后重新运行同样的场景确认，最后再按格式给出 SELFTEST 结论。`;
+            prompt = `行为验证发现了问题（见上文的测试输出）。请修复项目代码——不要改测试去迁就它——然后重新运行同一个检查确认，最后再按格式给出 SELFTEST 结论。`;
             continue;
           }
           break;
         }
-        warnings.push(`黑盒自测没有得出结论（${verdict === "SKIPPED" ? "模型选择跳过" : "没有给出 SELFTEST 结论行"}）${why ? `：${why}` : ""}`);
+        warnings.push(`行为验证没有得出结论（${verdict === "SKIPPED" ? "模型选择跳过" : "没有给出 SELFTEST 结论行"}）${why ? `：${why}` : ""}${passedCount > 0 ? "；验证器只通过了静态检查，逻辑正确性未经验证" : ""}`);
         return finish("unverified");
       }
 
-      return finish(passedCount > 0 ? "fixed" : "unverified");
+      /* -- 不需要（或不能）追加行为验证：行为性验证器通过、或低风险改动（文档/样式/纯注释）通过了静态检查 → fixed；
+       *    其余（静态检查通过但逻辑没验证，且自测被关掉）如实标为 unverified -- */
+      if (behavioralPassed === 0 && passedCount > 0 && risk === "normal") {
+        warnings.push("验证器只通过了静态检查（tsc / lint / build 一类），逻辑正确性未经验证");
+      }
+      return finish(behavioralPassed > 0 || (passedCount > 0 && risk === "low") ? "fixed" : "unverified");
     }
 
     return finish("failed", lastFailure ? `最后一次失败：\n${lastFailure}` : undefined);

@@ -26,8 +26,12 @@ export type AgentStatus =
   | "llm_error"  // LLM 不可用（鉴权/额度/网络，重试后仍失败）
   | "aborted";   // 用户中断
 
-/** 最近一次写入之后模型自己运行过的"有意义的命令"（排除 cat/ls 之类）：数量、最后一条是否成功、命令文本 */
-export type AgentEvidence = { runs: number; lastOk: boolean | null; lastCmd: string };
+/**
+ * 最近一次写入之后模型自己运行过的"有意义的命令"（排除 cat/ls 之类）：数量、最后一条是否成功、命令文本。
+ * behavioralRuns / behavioralOk 只统计"行为性"命令（运行测试、脚本、程序；tsc / lint / build 这类静态检查不算，见 checks.ts）；
+ * 不提供这两个字段的引擎视为"没有行为性证据"。
+ */
+export type AgentEvidence = { runs: number; lastOk: boolean | null; lastCmd: string; behavioralRuns?: number; behavioralOk?: boolean | null };
 
 export type AgentResult = {
   status: AgentStatus;

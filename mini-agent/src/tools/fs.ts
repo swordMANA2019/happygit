@@ -6,6 +6,7 @@ import { classify, decide, type FileOp } from "../policy.js";
 import { autoAllowed } from "../ui/confirm.js";
 import type { ToolCtx } from "./context.js";
 import { OMITTED_TAG_PREFIX, recordFileRead, recordFileWrite, recordFileDelete} from "./util.js"
+import { hasOutline, outlineOf } from "./outline.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_READ_LINES = 2000;
@@ -194,12 +195,35 @@ export async function deleteFile(ctx: ToolCtx, p: unknown): Promise<string> {
   return `已删除 ${String(p)}`;
 }
 
-export async function listFiles(ctx: ToolCtx, p: unknown, depth = 3): Promise<string> {
+/** symbols=true 时：最多读多少个文件、每个文件最大多大、符号概览总共最多多少字符（超出的文件只列名字） */
+const SYMBOL_FILES = 150;
+const SYMBOL_MAX_BYTES = 200 * 1024;
+const SYMBOL_BUDGET_CHARS = 12000;
+
+export async function listFiles(ctx: ToolCtx, p: unknown, depth = 3, symbols = false): Promise<string> {
   const r = await resolveForRead(ctx, p ?? ".");
   if (!isReadable(r)) return hint(r, "列出");
   const parts: string[] = [];
   const LIMIT = 500;
   let truncated = false;
+  let symFiles = 0;
+  let symChars = 0;
+  let symCut = false;
+
+  /** 文件后面附的符号概览；读不了/不是源码/超出预算就返回空串 */
+  async function symbolsOf(abs: string, name: string): Promise<string> {
+    const ext = path.extname(name).slice(1).toLowerCase();
+    if (!hasOutline(ext) || /\.(min|bundle|generated)\./i.test(name)) return "";   // 压缩/生成文件的符号没有意义
+    if (symFiles >= SYMBOL_FILES || symChars >= SYMBOL_BUDGET_CHARS) { symCut = true; return ""; }
+    try {
+      const st = await fs.stat(abs);
+      if (st.size > SYMBOL_MAX_BYTES) return "";
+      symFiles++;
+      const o = outlineOf(await fs.readFile(abs, "utf8"), ext);
+      symChars += o.length;
+      return o ? `  — ${o}` : "";
+    } catch { return ""; }
+  }
 
   async function walk(dir: string, d: number, prefix = "") {
     if (d < 0 || truncated) return;
@@ -215,11 +239,13 @@ export async function listFiles(ctx: ToolCtx, p: unknown, depth = 3): Promise<st
       if (e.name.startsWith(".") && e.name !== ".github") continue;
       if (isSensitivePath(path.relative(ctx.root, path.join(dir, e.name)))) continue;
       if (parts.length >= LIMIT) { truncated = true; return; }
-      parts.push(`${prefix}${e.name}${e.isDirectory() ? "/" : ""}`);
+      const sym = symbols && !e.isDirectory() ? await symbolsOf(path.join(dir, e.name), e.name) : "";
+      parts.push(`${prefix}${e.name}${e.isDirectory() ? "/" : ""}${sym}`);
       if (e.isDirectory()) await walk(path.join(dir, e.name), d - 1, `${prefix}  `);
     }
   }
   await walk(r.abs, depth);
   if (truncated) parts.push(`…（超过 ${LIMIT} 项已截断，请指定子目录或减小 depth）`);
+  if (symCut) parts.push("…（符号概览已达上限，后面的文件只列了名字；指定子目录再用 symbols=true 看其余）");
   return parts.join("\n") || `(空目录：${r.status === "external" ? r.abs : path.relative(ctx.root, r.abs) || "."})`;
 }

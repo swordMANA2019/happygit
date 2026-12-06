@@ -21,6 +21,7 @@ import { Workspace } from "../workspace.js";
 import { repairMessages } from "./memory.js";
 import { emptyState, renderStateBlock, type TaskState } from "../taskstate.js";
 import { emitTrace } from "../trace.js";
+import { classifyCommand } from "../checks.js";
 
 type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
@@ -46,9 +47,6 @@ const defaultJobs = () => (sharedJobs ??= new JobManager());
  * 一轮里的工具调用怎么排：并发 / 顺序、重复检测、验证证据。
  * 单个工具怎么执行见 tools/dispatch.ts（dispatchTool）
  * ========================================================================= */
-
-/** 只是"看一眼"的命令：不能算作"改完后验证过"的证据 */
-const TRIVIAL_CMD = /^\s*(cat|ls|dir|type|echo|pwd|cd|head|tail|wc|find|tree|which|where|get-content|get-childitem|git\s+(status|diff|log|show))\b/i;
 
 /** 工具返回里表示"这次调用没成功"的开头（界面里把这条观察标红） */
 const FAILED_OBSERVATION = /^\[(工具错误|参数错误|已拒绝|命令失败|命令已被终止|未知工具|已中断)/;
@@ -420,10 +418,16 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
   /** 记录"改完之后跑过的有意义的命令"。一批并发命令一起记：失败的排在最后记，所以只要有一条失败，lastOk 就是 false，与谁先跑完无关 */
   const noteRuns = (runs: Array<{ command: string; res: string }>) => {
     const failed = (r: { res: string }) => /^\[(命令失败|命令已被终止|工具错误|参数错误|已中断)/.test(r.res);
-    const real = runs.filter((r) => !r.res.startsWith("[已拒绝]") && !TRIVIAL_CMD.test(r.command));
+    const real = runs.filter((r) => !r.res.startsWith("[已拒绝]") && classifyCommand(r.command) !== "trivial");
     for (const r of real.sort((a, b) => Number(failed(a)) - Number(failed(b)))) {
       const bg = /^\[(已在后台|仍在运行)/.test(r.res);
-      evidence = { runs: evidence.runs + 1, lastOk: bg ? null : !failed(r), lastCmd: r.command };
+      const ok = bg ? null : !failed(r);
+      const behavioral = classifyCommand(r.command) === "behavioral";
+      evidence = {
+        runs: evidence.runs + 1, lastOk: ok, lastCmd: r.command,
+        behavioralRuns: (evidence.behavioralRuns ?? 0) + (behavioral ? 1 : 0),
+        behavioralOk: behavioral ? ok : (evidence.behavioralOk ?? null),
+      };
     }
   };
 

@@ -83,7 +83,7 @@ function describe(res: FixResult): string {
     case "fixed":
       return `${answer}\n✅ 修改完成（${res.attempts} 轮，验证通过）${files}\n（不满意可输入 /undo 撤销）`;
     case "selftested":
-      return `${answer}\n✅ 修改完成，并通过【模型黑盒自测】（项目没有自带验证器；结论取决于上面“验证”一节里的实际运行证据）${files}\n（不满意可输入 /undo 撤销）`;
+      return `${answer}\n✅ 修改完成，并通过【行为验证】（项目自带的验证器没有覆盖运行行为；结论取决于上面“验证”一节里模型实际运行的命令和结果）${files}\n（不满意可输入 /undo 撤销）`;
     case "unverified":
       return `${answer}\n⚠️  已完成修改，但【未能自动验证】（详见 warnings）${files}\n（可输入 /undo 撤销）`;
     case "no_change":

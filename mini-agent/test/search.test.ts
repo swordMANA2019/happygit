@@ -154,13 +154,14 @@ test("同一词根的不同词形：提示改搜词根", async () => {
   assert.match(out, /summar/);
 });
 
-test("搜索次数提示：第 4 次温和提醒，第 7 次强提醒", async () => {
+test("搜索次数提示：沿线索追踪要搜好几个不同目标——第 8 次才温和提醒，第 12 次才强提醒", async () => {
   const ctx = newCtx();
   const outs: string[] = [];
-  for (let i = 0; i < 7; i++) outs.push(await searchCode(ctx, `kw${i}x`));
-  assert.doesNotMatch(outs[2], /\[提示\] 本轮/);
-  assert.match(outs[3], /本轮已调用 search_code 4 次/);
-  assert.match(outs[6], /第 7 次 search_code/);
+  for (let i = 0; i < 12; i++) outs.push(await searchCode(ctx, `kw${i}x`));
+  for (const i of [0, 3, 6]) assert.doesNotMatch(outs[i], /\[提示\] 本轮/, `第 ${i + 1} 次不该提醒`);   // 旧版在第 4 次就开始提醒
+  assert.match(outs[7], /本轮已调用 search_code 8 次/);
+  assert.match(outs[7], /顺着线索在追踪不同的目标，可以继续/);
+  assert.match(outs[11], /第 12 次 search_code/);
 });
 
 test("越界 / 不存在的子路径 仍然报错", async () => {
@@ -169,7 +170,7 @@ test("越界 / 不存在的子路径 仍然报错", async () => {
   assert.equal(await searchCode(newCtx(), ""), "query 不能为空");
 });
 
-test("schema：queries / sub_path / query 的说明引导模型一次搜完，且不再鼓励并行多次调用", () => {
+test("schema：queries / sub_path / query 的说明引导模型把同一目标一次搜完；不同目标允许并行", () => {
   const def: any = TOOLS.find((t: any) => t.function.name === "search_code");
   const props = def.function.parameters.properties;
   assert.equal(props.queries.type, "array");
@@ -178,5 +179,7 @@ test("schema：queries / sub_path / query 的说明引导模型一次搜完，�
   assert.match(props.sub_path.description, /默认不要传/);
   assert.match(props.query.description, /词根/);
   assert.doesNotMatch(JSON.stringify(def), /可在同一轮并行调用多次/);
-  assert.match(def.function.description, /不要并行发多个 search_code/);
+  assert.match(def.function.description, /同一目标的多个候选放进 queries 一次搜完/);
+  assert.match(def.function.description, /不同目标可以在同一轮并行发出多个 search_code/);
+  assert.doesNotMatch(def.function.description, /不要并行发多个 search_code/);
 });

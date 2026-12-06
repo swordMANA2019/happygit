@@ -91,8 +91,8 @@ export async function dispatchTool(name: string, args: any, ctx: ToolCtx): Promi
         return out;
       }
       case "save_notes":  return saveNotes(ctx.state, args);
-      case "list_files":  return await listFiles(ctx, args.path ?? ".", args.depth ?? 3);
-      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path, args.queries);
+      case "list_files":  return await listFiles(ctx, args.path ?? ".", args.depth ?? 3, args.symbols === true);
+      case "search_code": return await searchCode(ctx, args.query, args.max_results ?? 40, args.sub_path, args.queries, { include: args.include, regex: args.regex });
       case "read_document": return await readDocument(ctx, args.path, args.start_page, args.end_page);
       case "view_image":  return await loadImage(ctx, args.path);
       case "ppt_read": case "ppt_edit": case "ppt_lint": case "ppt_look":

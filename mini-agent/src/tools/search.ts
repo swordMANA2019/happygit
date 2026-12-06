@@ -3,7 +3,8 @@ import path from "node:path";
 import { IGNORE, TEXT_EXT } from "../config.js";
 import { isSensitivePath } from "../guard.js";
 import { ToolCtx } from "./context.js";
-import { SearchHitCollector, recordSearchCollector } from "./util.js";
+import { SearchHitCollector, recordSearchCollector, searchOptTag } from "./util.js";
+import { makeIncludeMatcher, includePatterns } from "./glob.js";
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -59,13 +60,22 @@ export function parseQuery(text: string): ParsedQuery {
   return { text, key: text.toLowerCase(), plain: true, re: new RegExp(esc(text), "i") };
 }
 
-function parseQueries(query: unknown, extra: unknown): { list: ParsedQuery[]; dropped: number } {
+/** regex 模式：query 原样当正则（忽略大小写，逐行匹配）。无效的正则抛 SyntaxError，由调用方转成错误信息 */
+const MAX_REGEX_LEN = 300;
+export function parseRegexQuery(text: string): ParsedQuery {
+  if (text.length > MAX_REGEX_LEN) throw new SyntaxError(`正则过长（${text.length} > ${MAX_REGEX_LEN} 字符）`);
+  // 带量词的分组再被量词修饰（(a+)+、(.*)*、(\w+\s?)+）是灾难性回溯的典型形态：在一行很长的文本上会卡死整个进程，直接拒绝
+  if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/.test(text)) throw new SyntaxError("含嵌套量词（如 (a+)+），可能导致灾难性回溯，请改写");
+  return { text, key: `re:${text}`, plain: false, re: new RegExp(text, "im") };
+}
+
+function parseQueries(query: unknown, extra: unknown, regex = false): { list: ParsedQuery[]; dropped: number } {
   const raw = [query, ...(Array.isArray(extra) ? extra : [])].filter((x): x is string => typeof x === "string" && x.trim() !== "");
   const seen = new Set<string>();
   const list: ParsedQuery[] = [];
   let dropped = 0;
   for (const t of raw) {
-    const p = parseQuery(t);
+    const p = regex ? parseRegexQuery(t) : parseQuery(t);
     if (seen.has(p.key)) continue;
     seen.add(p.key);
     if (list.length >= MAX_QUERIES) { dropped++; continue; }
@@ -84,6 +94,8 @@ interface SearchRecord {
   /** 相对项目根的目录/文件（"/" 分隔）；"" = 整个项目 */
   scope: string;
   scopeLabel: string;
+  /** include 过滤（规整后的模式串）；"" = 不过滤。只有"没过滤"或"过滤条件相同"的旧搜索才能覆盖新搜索 */
+  include: string;
   /** 扫描结束且没有被截断：该范围内的匹配全部在 collector 里 */
   complete: boolean;
   collector?: SearchHitCollector;
@@ -136,9 +148,12 @@ function siblingHint(prior: SearchRecord[], next: ParsedQuery[]): string | undef
   return undefined;
 }
 
+/** 沿线索追踪一个问题（HTML → JS → CSS → 接口 → 服务端）正常就要搜好几个不同的目标，所以阈值放宽；重复搜同一目标由账本的"已覆盖"逻辑拦截 */
+export const BUDGET_SOFT = 8;
+export const BUDGET_HARD = 12;
 function budgetHint(seq: number): string | undefined {
-  if (seq >= 7) return `[提示] 本轮已是第 ${seq} 次 search_code，已超过上限（同一目标最多 3 次）：不要再调用 search_code。下一步只能是 read_file 读已有命中的文件，或直接向用户说明已找到什么、没找到什么。`;
-  if (seq >= 4) return `[提示] 本轮已调用 search_code ${seq} 次（规则：同一目标最多 3 次）。如果这些搜索都是为了同一个目标：下一步必须是 read_file 读已有命中的文件，不要再搜；只有要查的是一个全新的目标、或读完文件后需要一个此前从没搜过的新关键字，才可以再搜，并把所有候选词一次写进 queries。`;
+  if (seq >= BUDGET_HARD) return `[提示] 本轮已是第 ${seq} 次 search_code，信息应当已经足够：下一步用 read_file 读已有命中的文件，或直接向用户说明已找到什么、没找到什么，不要再继续搜。`;
+  if (seq >= BUDGET_SOFT) return `[提示] 本轮已调用 search_code ${seq} 次。如果是顺着线索在追踪不同的目标，可以继续；如果是在反复搜同一个目标，请停止：先 read_file 读已有命中处，再决定下一步。`;
   return undefined;
 }
 
@@ -149,11 +164,23 @@ export async function searchCode(
   query: string,
   maxResults = 40,
   subPath?: string,
-  extraQueries?: unknown
+  extraQueries?: unknown,
+  opts: { include?: unknown; regex?: unknown } = {}
 ): Promise<string> {
-  const { list: queries, dropped } = parseQueries(query, extraQueries);
+  const regexMode = opts.regex === true;
+  let parsed: ReturnType<typeof parseQueries>;
+  try {
+    parsed = parseQueries(query, extraQueries, regexMode);
+  } catch (e: any) {
+    return `[参数错误] 正则无效：${e?.message ?? e}。把特殊字符转义（如 \\. \\( \\[），或去掉 regex=true 按字面量搜索。`;
+  }
+  const { list: queries, dropped } = parsed;
   if (!queries.length) return "query 不能为空";
-  const label = queries.map((q) => q.text).join(" | ");
+  const patterns = includePatterns(opts.include);
+  const include = patterns.join(",");
+  const inc = makeIncludeMatcher(patterns);
+  const optTag = searchOptTag(opts.include, opts.regex);
+  const label = queries.map((q) => q.text).join(" | ") + (include ? `  （仅 ${include}）` : "");
   const asked = Number(maxResults);
   maxResults = Number.isFinite(asked) && asked >= 1 ? Math.floor(asked) : 40;
   const clampedNote = maxResults > MAX_RESULTS_CAP ? `\n（max_results=${maxResults} 超过上限，已按 ${MAX_RESULTS_CAP} 处理）` : "";
@@ -172,7 +199,8 @@ export async function searchCode(
   const prior = ledger.slice();
   let finish!: () => void;
   const rec: SearchRecord = {
-    queries, label, scope, scopeLabel: scope === "" ? "整个项目（含所有子目录）" : `${scope}/（含子目录）`,
+    queries, label, scope, scopeLabel: (scope === "" ? "整个项目（含所有子目录）" : `${scope}/（含子目录）`) + (include ? `，仅 ${include} 文件` : ""),
+    include,
     complete: false,
     ready: new Promise<void>((r) => { finish = r; }),
   };
@@ -189,12 +217,17 @@ export async function searchCode(
     const explicitNoise = isNoiseFile(path.basename(searchPath));
     for (const p of prior) {
       if (explicitNoise || !scopeContains(p.scope, scope) || !covers(p.queries, queries)) continue;
+      // 旧搜索自己带了 include 过滤：它没看过的文件类型不能当作"已搜过"
+      if (p.include !== "" && p.include !== include) continue;
       await p.ready;
       if (!p.complete || !p.collector) continue;
-      const derived = p.collector.derive((rel) => scopeContains(scope, rel.split(path.sep).join("/")), queries.map((q) => q.re), maxResults);
+      const derived = p.collector.derive((rel) => {
+        const r = rel.split(path.sep).join("/");
+        return scopeContains(scope, r) && (!inc || inc(r));
+      }, queries.map((q) => q.re), maxResults);
       rec.collector = derived;
       rec.complete = !derived.truncated;
-      recordSearchCollector(ctx, query, extraQueries, subPath, derived);
+      recordSearchCollector(ctx, query, extraQueries, subPath, derived, optTag);
       const why =
         `♻ 本次请求已被先前的搜索覆盖：search_code("${p.label}")（范围：${p.scopeLabel}）当时已完整搜遍，不存在遗漏；` +
         `这次只是它的子集，所以没有重新扫描，也不会有新命中。下面是其中符合本次条件的 ${derived.total} 处——请直接 read_file，不要再换子目录/子串重复搜索。`;
@@ -213,8 +246,15 @@ export async function searchCode(
       return true;
     };
     // 多个关键字合成一个正则：每一行只扫一遍，而不是每个关键字扫一遍
-    const any = queries.length === 1 ? queries[0].re : new RegExp(queries.map((q) => `(?:${q.re.source})`).join("|"), "i");
-    const matches = (s: string) => any.test(s);
+    let any: RegExp | null = queries[0].re;
+    if (queries.length > 1) {
+      try { any = new RegExp(queries.map((q) => `(?:${q.re.source})`).join("|"), regexMode ? "im" : "i"); }
+      catch { any = null; }   // 用户写的几个正则合不到一起（如反向引用编号冲突）：退回逐个匹配
+    }
+    const test = any ? (s: string) => any!.test(s) : (s: string) => queries.some((q) => q.re.test(s));
+    // 用户写的正则可能很慢：超长行（压缩代码、数据文件）只看前 LINE_CAP 个字符
+    const LINE_CAP = 2000;
+    const matches = regexMode ? (s: string) => test(s.length > LINE_CAP ? s.slice(0, LINE_CAP) : s) : test;
 
     /** 读文件并找出命中的行号（纯计算，没有副作用：可以多个文件并发做，再按目录顺序依次登记结果） */
     interface Loaded { relPath: string; lines: string[]; idxs: number[] }
@@ -234,7 +274,8 @@ export async function searchCode(
       }
       // 整个文件先扫一遍：绝大多数文件根本不含关键字，不必切行。
       // （是行匹配的超集——标识符展开里的 \s 可能跨行——所以只会多放行，不会漏掉）
-      if (!any.test(text)) return null;
+      // 正则模式不做整文件预筛：用户的正则在整个大字符串上回溯代价不可控，逐行（有长度上限）更稳
+      if (!regexMode && !matches(text)) return null;
       const lines = text.split(/\r?\n/);
       const idxs: number[] = [];
       for (let i = 0; i < lines.length; i++) if (matches(lines[i])) idxs.push(i);
@@ -294,6 +335,7 @@ export async function searchCode(
 
         const relPath = path.relative(ctx.root, absPath);
         if (isSensitivePath(relPath)) continue;
+        if (inc && !inc(relPath.split(path.sep).join("/"))) continue;
 
         const noise = isNoiseFile(e.name) && TEXT_EXT.has(path.extname(e.name));
         if (noise) noiseSkipped++;
@@ -317,7 +359,7 @@ export async function searchCode(
 
     rec.collector = collector;
     rec.complete = !collector.truncated && collector.countExact;
-    recordSearchCollector(ctx, query, extraQueries, subPath, collector);
+    recordSearchCollector(ctx, query, extraQueries, subPath, collector, optTag);
 
     return collector.format(label, skipped, { scopeLabel: rec.scopeLabel, labels: queries.map((q) => q.text), noiseSkipped }) + droppedNote + hints();
   } finally {
