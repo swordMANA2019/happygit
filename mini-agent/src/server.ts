@@ -4,14 +4,14 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AddressInfo } from "node:net";
-import { INITIAL_MODEL, BACKEND, modelCatalog, resolveModel, type ModelOption } from "./config.js";
+import { INITIAL_MODEL, BACKEND, modelCatalog, resolveModel, type ModelOption } from "./config/config.js";
 import { uiContext, type TraceEvent } from "./trace.js";
 import { openServerLog } from "./ui/server-log.js";
 import { PptWatcher, formatWatchEvent } from "@mini-agent/ppt-sdk";
 import { pptAvailableNow, pptBackupDir, warmPpt } from "./tools/ppt.js";
 import { Session, type Prompter } from "./session.js";
 import { handle, runBuiltin, printBanner, type CommandEnv } from "./commands.js";
-import { renderHtml } from "./ui/diffview.js";
+import { renderHtml, summaryRows, type DiffSummaryRow } from "./ui/diffview.js";
 import { captureConsole } from "./ui/capture.js";
 import { openAppWindow } from "./ui/launch.js";
 import { findCustomIcon, defaultDataDir } from "./ui/icon.js";
@@ -53,7 +53,8 @@ export type UiEvent =
   | { t: "askdone"; chat?: string; id: number }
   | { t: "busy"; chat?: string; busy: boolean }
   | { t: "state"; chat?: string; state: UiState }
-  | { t: "diff"; chat?: string; id: string; title: string; files: number }
+  | { t: "diff"; chat?: string; id: string; title: string; files: number; summary?: DiffSummaryRow[] }
+  | { t: "diffsummary"; chat?: string; files: DiffSummaryRow[] }
   | { t: "chats"; chats: ChatInfo[]; repos: string[]; models: ModelOption[] }
   | { t: "removed"; chat: string }
   | { t: "bye" };
@@ -134,7 +135,7 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
   const exec = opts.exec ?? (async (ses, watcher, input, env) => {
     const r = await runBuiltin(ses, watcher, input, env);
     if (r === "exit") return "exit";
-    if (r === "none") await handle(ses, input);
+    if (r === "none") await handle(ses, input, env);
     return "handled";
   });
 
@@ -259,8 +260,10 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
           const pid = crypto.randomBytes(6).toString("hex");
           diffPages.set(pid, renderHtml(diffs, title));
           while (diffPages.size > 20) diffPages.delete(diffPages.keys().next().value as string);
-          emitChat(chat, { t: "diff", id: pid, title, files: diffs.length });
+          // 发送 diff 事件（保留 iframe 沙箱页面），同时附带 summaryRows 供前端显示变更摘要
+          emitChat(chat, { t: "diff", id: pid, title, files: diffs.length, summary: summaryRows(diffs) });
         },
+        showDiffSummary: async (diffs) => { emitChat(chat, { t: "diffsummary", files: summaryRows(diffs) }); },
       },
     };
     chats.push(chat);

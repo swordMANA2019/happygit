@@ -3,7 +3,7 @@ import path from "node:path";
 import { defaultDataDir } from "./ui/icon.js";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { INITIAL_MODEL } from "./config.js";
+import { INITIAL_MODEL } from "./config/config.js";
 import { PptWatcher, formatWatchEvent } from "@mini-agent/ppt-sdk";
 import { pptBackupDir } from "./tools/ppt.js";
 import { Session, type Prompter } from "./session.js";

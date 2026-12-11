@@ -11,6 +11,7 @@
         "tsx"
       ],
       "program": "${workspaceFolder}/src/index.ts",
+      "args": ["--cli"],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
       "envFile": "${workspaceFolder}/.env",
@@ -23,6 +24,7 @@
       "type": "node",
       "request": "launch",
       "program": "${workspaceFolder}/dist/index.js",
+      "args": ["--cli"],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
       "envFile": "${workspaceFolder}/.env",

@@ -45,6 +45,9 @@ before(async () => {
   const port = (server.address() as AddressInfo).port;
   // config / llm 在 import 时读环境变量：必须先设好再动态 import（每个测试文件是独立进程）
   process.env.AGENT_BACKEND = "native";
+  // 本文件测的是 native ReAct 循环里的折叠（watchFold 只在 native 链路上），
+  // 而 AGENT_ENGINE 可能被外部环境设成 workflow（图引擎不做折叠）：显式钉住，避免测试随环境漂移
+  process.env.AGENT_ENGINE = "native";
   process.env.OPENAI_BASE_URL = `http://127.0.0.1:${port}/v1`;
   process.env.OPENAI_API_KEY = "test";
   process.env.AGENT_MODEL = "qwen-plus";

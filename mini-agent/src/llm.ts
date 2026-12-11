@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { LLM_TIMEOUT_MS } from "./config.js";
+import { LLM_TIMEOUT_MS } from "./config/config.js";
 import { PPT_TOOL_DEFS, PPT_READ_NAMES } from "@mini-agent/ppt-sdk";
 
 export const client = new OpenAI({

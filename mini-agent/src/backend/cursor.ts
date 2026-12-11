@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { HEARTBEAT_MS, normalizeCursorModel } from "../config.js";
+import { HEARTBEAT_MS, normalizeCursorModel } from "../config/config.js";
 import { emitTrace, uiContext } from "../trace.js";
 import { Workspace } from "../workspace.js";
 import { captureBaseline, recordChanges, type TrackResult } from "./tracker.js";

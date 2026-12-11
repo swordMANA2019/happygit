@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { IGNORE } from "../config.js";
+import { IGNORE } from "../config/config.js";
 import type { Workspace } from "../workspace.js";
 
 /**

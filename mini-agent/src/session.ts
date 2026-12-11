@@ -10,7 +10,7 @@ import { ensureManifest, invalidateManifest } from "./probe.js";
 import { confirmOps } from "./ui/confirm.js";
 import type { ApproveFn } from "./tools/context.js";
 import type { Workspace } from "./workspace.js";
-import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config.js";
+import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config/config.js";
 import {
   type Msg, addNote, BackgroundCompactor, saveConversation, loadConversation, clearConversation,
 } from "./native/memory.js";

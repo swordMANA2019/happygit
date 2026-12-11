@@ -1,7 +1,7 @@
 // src/critic.ts（无 zod 版，其余不变）
 import type OpenAI from "openai";
 import { client} from "./llm.js";
-import { MODEL, extraBodyFor } from "./config.js";
+import { MODEL, extraBodyFor } from "./config/config.js";
 
 export type CriticResult = {
   pass: boolean;

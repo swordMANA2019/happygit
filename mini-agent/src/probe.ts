@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type OpenAI from "openai";
 import { client } from "./llm.js";
-import { MODEL, MANIFEST_TTL_MS, extraBodyFor } from "./config.js";
+import { MODEL, MANIFEST_TTL_MS, extraBodyFor } from "./config/config.js";
 import { execCommand } from "./tools/shell.js";
 
 // npx 一律加 --no-install：本地没装就应判定"不可用"，而不是在探测阶段去联网下载

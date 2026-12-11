@@ -64,13 +64,26 @@ export type Decision = { verdict: Verdict; why: string };
  * ask   破坏性或高风险——需要人确认
  * allow 其余自动放行（默认的 Agent 模式就是授权它修改代码；只读的 /ask 根本没有写工具）
  */
-export function decide(op: FileOp, approved?: ReadonlySet<string>): Decision {
+/**
+ * 风险判定：deny 永远优先，任何"已授权"都不能越过它。
+ *
+ * @param approved    本会话已授权的文件（用户选过 always）
+ * @param preApproved 图引擎审批节点刚刚确认过的文件（一次性，调用方负责消费）
+ */
+export function decide(
+  op: FileOp,
+  approved?: ReadonlySet<string>,
+  preApproved?: ReadonlySet<string>,
+): Decision {
   const s = op.resolved.status;
+  // 硬性拒绝：路径越界 / 被阻止 / 不存在 / 有歧义。任何授权都不能越过这一条。
   if (s === "outside" || s === "escape" || s === "blocked" || s === "notfound" || s === "candidate") {
     return { verdict: "deny", why: op.resolved.note || `路径不可用（${s}）` };
   }
   // 自测草稿区（.agent/scratch）：测试脚本/假数据随便写、随便删，不打扰用户
   if (/\/\.agent\/scratch\//.test(op.resolved.abs.replace(/\\/g, "/"))) return { verdict: "allow", why: "自测草稿区" };
+  // 图引擎的审批节点已经就这次操作问过用户了，不再重复询问（deny 已在上面拦掉）
+  if (preApproved?.has(op.resolved.abs)) return { verdict: "allow", why: "审批节点已确认" };
   if (op.action === "delete") return { verdict: "ask", why: "删除文件" };
   if (approved?.has(op.resolved.abs)) return { verdict: "allow", why: "本会话已授权" };
   if (op.action === "create" && isConfigLike(op.path)) return { verdict: "ask", why: "新建配置类文件" };

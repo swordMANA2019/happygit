@@ -1,0 +1,211 @@
+feat(workflow): approval suspend/resume, engine selection, step numbers in traces, resilient rate-limit retry
+
+The workflow (LangGraph) engine could not be used for real tasks: it had no way to ask the
+user before a write, it was not reachable from the main flow, its traces had no step numbers,
+and it died on rate limiting.
+
+1. Approval suspend/resume (src/type.ts, src/workflow/graph.ts, src/workflow/agent.ts)
+   A graph cannot block waiting for a user, so an unapproved write suspends it with
+   interrupt() and the caller resumes with a verdict.
+   - type.ts: AgentStatus gains "awaiting_approval"; AgentResult gains `threadId` and
+     `approval` (ApprovalRequest: pending tool calls, the FileOp[] from policy.classify, a
+     message). ApprovalVerdict = "approved" | "rejected" | "always", same as native.
+   - graph.ts: new approve node between agent and tools. precheckApproval decides
+     allow / reject / ask; ask calls interrupt(). parseDecision normalises the resume value
+     and is fail-closed. rejectRisky writes a ToolMessage per rejected call so the model sees
+     why. "always" records the path in ctx.approved, honoured by decide() for the session.
+     afterApprove sends a rejected round to context (re-plan) instead of tools.
+   - agent.ts: runAgent catches GraphInterrupt and returns "awaiting_approval" with threadId
+     and the request; resumeAgent(threadId, verdict, opts) resumes. The graph interrupt maps
+     to "aborted" and the graph's "rate_limited" to "llm_error", with afterAgent's terminal
+     list updated to match.
+
+2. Engine selection layer (src/agent-engine.ts, new; src/engine.ts)
+   runAgentTask picks the engine from AGENT_ENGINE: unset or "native" (default, unchanged)
+   uses src/native/agent.ts, "workflow" uses the graph. The layer turns each suspension into
+   one approve callback, calls resumeAgent and loops until the graph stops suspending, so
+   callers still see a single call and never handle threadId. No approve callback means
+   rejected (fail-closed, as native) with a warning. MAX_APPROVAL_ROUNDS (50) guards against a
+   loop. toResult normalises the resumed state and detects a re-suspension via __interrupt__,
+   otherwise the loop would break after the first round. engine.ts calls runAgentTask at both
+   call sites (main turn and verification turn).
+
+3. Step numbers in traces (src/workflow/graph.ts)
+   Every tool call was logged as "[步骤 ?]": src/trace.ts renders `ev.step ?? "?"`, native
+   passes step (src/native/agent.ts:480) but both emitTrace calls in graph.ts omitted it.
+   state.step was there all along, it was just never forwarded.
+
+4. Rate limiting (src/workflow/graph.ts)
+   In a real run (test.log, 13 steps) 8 steps hit 429; step 13 was only where the retry budget
+   ran out. The old withRateLimitRetry had no cap on the backoff (2s -> 48s, ~98s total, and
+   the long sleeps missed the quota-recovery window), ignored Retry-After, and nothing
+   throttled the request rate.
+   - withRateLimitRetry: waits capped (capMs, default 20s) and jittered; Retry-After wins over
+     the computed backoff; maxRetries via AGENT_LLM_RETRIES (default 8, was a hard-coded 6)
+     because glm-4.7-flash recovers slowly; the sleep is abortable.
+   - parseRetryAfter: also reads response.headers.get("retry-after") besides plain header
+     objects and retryAfter; accepts seconds, milliseconds and HTTP-date.
+   - New throttleModelCall: minimum interval between model calls
+     (AGENT_MIN_CALL_INTERVAL_MS, default 800ms, 0 disables), but only while a 429 has been
+     seen within AGENT_RATE_LIMIT_MEMORY_MS (default 60s). An unconditional interval punishes
+     fast models: at 300ms per call a 10-step task would go from 3s to 8s, and those calls
+     would not have hit the limit anyway. Slow models already exceed the interval, so the
+     throttle never fires for them either. This prevents 429s instead of reacting to them, and
+     is deliberately not a copy of native, which only backs off after a failure and gives up
+     after 4 attempts.
+   - withRateLimitRetry / parseRetryAfter / abortableSleep / throttleModelCall / noteRateLimit
+     are exported for tests.
+
+5. Context compaction (src/workflow/graph.ts, src/workflow/config.ts)
+   contextNode summarised history but the summary was only ever appended to the system prompt,
+   and the summarising itself could kill the task.
+   - The summary is now a user message injected ahead of the kept messages instead of being
+     concatenated into the system prompt. A summary that grows every round made the system
+     prompt change every round, which defeats the server-side prefix cache; the system prompt
+     is now stable. state.summary is still the accumulator across rounds.
+   - renderForSummary truncates by role instead of a flat 400 chars: human/ai 3000, tool 600,
+     write results keep the path and a line count rather than the file body. A 500-line file
+     used to reach the summariser as its first 400 characters.
+   - renderOldMessages takes the budget from the newest message backwards. The old code did
+     plain.slice(0, 20000) over the oldest-first join, so with 50 old messages the last 40
+     never reached the summary at all and were dropped.
+   - splitChunks + SUMMARY_PARALLEL summarise long transcripts in parallel chunks
+     (AGENT_SUMMARY_CHUNK_TARGET, AGENT_SUMMARY_PARALLEL) instead of one truncated call.
+   - A failed summary no longer fails the task: it warns and falls back to trimming. The
+     summary model is an optimisation, not a requirement. A failure is remembered for
+     AGENT_SUMMARY_RETRY_MS (default 5min) so a misconfigured model is not retried on every
+     contextNode pass; in a real run that was 9 identical 400s.
+   - The summary call now gets the abort signal and AGENT_SUMMARY_RETRIES (default 8), and the
+     SDK-level maxRetries drops from 4 to 1. The two layers multiplied: 5 x 9 = 45 requests,
+     each waiting up to 20s.
+   - compactSummary re-compresses the accumulated summary past AGENT_SUMMARY_MAX_CHARS so it
+     cannot grow without bound.
+   - SUMMARIZE_AT (AGENT_SUMMARIZE_AT, default 0.5) replaces the hard-coded 0.9, matching
+     native's earlier trigger.
+
+Tests
+  - test/workflow-approve.test.ts (18): read-only tools need no approval; low-risk edits pass
+    like native; delete and new config files ask; autoApprove passes writes; an approved path
+    is not asked again; delete still asks when approved (same order as native decide);
+    out-of-scope and protected paths are denied; unparsable paths and a missing ctx are
+    fail-closed; run_command is not a write tool; parseDecision handles every resume shape;
+    rejectRisky backfills a tool message per rejected call; preApproved promotes ask to allow
+    but never overrides deny.
+  - test/workflow-tools-node.test.ts (4): tools node returns messages, resets approval to
+    pending, pairs results with tool_calls in order, backfills a ToolMessage for a missing call.
+  - test/workflow-ratelimit.test.ts (14): Retry-After from headers and headers.get, no
+    Retry-After, non-rate-limit errors are not retried, retry-then-succeed, budget exhaustion
+    calls onFinalFail, waits stay under capMs + jitter, Retry-After preferred over backoff,
+    abortableSleep returns immediately when already aborted, abort during the wait ends the
+    loop, no throttle wait before any 429 (2ms for 5 calls), throttle engages after a 429
+    (803ms), reset restores the zero-cost path, an aborted signal skips the throttle wait.
+  - test/workflow-summary.test.ts (12): short messages pass through; human/ai keep head and
+    tail with the middle elided; tool output is cut harder than human text; write results keep
+    the path and line count, not the body; multimodal content is labelled; the render budget is
+    respected; renderOldMessages keeps the newest messages when the budget is short and all of
+    them in order when it is not; an empty list renders empty; splitChunks leaves short text
+    alone, splits long text without losing content, and keeps chunks near the target.
+  - package.json: test:agent is a hard-coded file list, so the new files would never have run;
+    all four are added. test:agent 154 pass (124 before + 30 new).
+
+Verification
+  - tsc --noEmit clean, eslint --max-warnings=0 clean, npm test 154/154.
+  - Real run in /mnt/build/temp/app with AGENT_ENGINE=workflow and glm-4.7-flash: 8
+    "[步骤 N]" lines, 0 "[步骤 ?]", 0 rate-limit events (the reference log had 8), finished
+    with [done] steps=7 tools=8.
+  - Compaction under pressure, same task with AGENT_TOKEN_LIMIT=3000 AGENT_KEEP_MESSAGES=4:
+    the summary model was misconfigured ("auto" rejected with 400), the old code would have
+    thrown and ended the task; it now warns once, falls back to trimming and finishes
+    [done] steps=21 tools=35. The single warning confirms the failure memory.
+  - Not verified: the retry policy under a real 429 (the run stayed under the quota, so
+    backoff/Retry-After is covered by unit tests only), the approval loop against a real
+    interactive approval UI, and a successful summary (the configured summary model was
+    rejected, so only the fallback path ran end to end).
+
+Notes for committing: git add -A src/type.ts src/agent-engine.ts src/engine.ts
+src/workflow/graph.ts src/workflow/agent.ts src/workflow/config.ts
+test/workflow-approve.test.ts test/workflow-tools-node.test.ts
+test/workflow-ratelimit.test.ts test/workflow-summary.test.ts package.json commit_message.txt
+(src/agent-engine.ts is new.)
+Do not commit mini-agent/.env (modified outside this change).
+
+---
+
+feat(trace): unify trace emission, silence sub-agents, fix abort status; extract workflow memory
+
+Two rounds of work on the workflow (LangGraph) engine: trace emission was inconsistent with
+native in five ways, and agentNode computed isAbort/isTimeout but never used them, so a user
+interrupt was reported as an LLM failure.
+
+1. Trace emission unified in src/trace.ts (new shared layer)
+   The same logic was copy-pasted at every call site and had drifted from native.
+   - FAILED_OBSERVATION / isFailedObservation(): the failure-prefix regex now lives in one
+     place and is shared by native and workflow. The workflow copy was missing 5 of the
+     prefixes ([工具错误], [参数错误], [命令失败], [命令已被终止], [未知工具]), so those
+     observations were rendered as successes.
+   - isSubAgent(depth): depth > 0 means a delegate sub-agent.
+   - emitToolTrace(depth, step, call, result?): emits the action + observation pair for one
+     tool call, handling sub-agent silence and argument truncation internally.
+   - endStreamThought(depth, streamRunId): closes a streamed thought with done: true.
+     onStream only ever sent increments (done: false), so the frontend never ended the
+     thinking block.
+
+2. src/workflow/graph.ts: 4 trace call sites collapsed from 20+ inline lines to 1 call each
+   - action trace: for-loop + inline object -> emitToolTrace(...)
+   - observation trace: nested if + hand-written ok check -> emitToolTrace(...), ok now uses
+     the shared regex
+   - rate-limit thought: gains step, gains the isSubAgent guard
+   - orphan diagnostic: gains the isSubAgent guard and step
+   - endStreamThought(...) after a successful model call
+
+3. src/workflow/agent.ts
+   - streamRunId: stream-${Date.now()}-${++streamSeq}; a bare Date.now() collides when two
+     runs start in the same millisecond.
+   - streamRunId is passed through configurable so the stream can be closed.
+   - onStream gains an isSubAgent(depth) guard: a sub-graph inherits the main graph's config
+     (subagent.ts spreads config.configurable), so without it sub-agent streaming leaked into
+     the main conversation.
+   - depth: 0 hoisted to a variable and shared with configurable.
+
+4. src/native/agent.ts: local FAILED_OBSERVATION removed, uses isFailedObservation.
+
+5. agentNode error routing (src/workflow/graph.ts)
+   isAbort / isTimeout were computed and then never read; the catch branch unconditionally
+   returned status "llm_error". AgentStatus distinguishes "aborted" (user interrupt) from
+   "llm_error" (LLM unavailable), and afterAgent treats both as terminal, so a Ctrl-C was
+   reported to the user as "模型调用失败". runAgent's signal.aborted branch only runs when
+   app.invoke throws, which it does not here.
+   - status is now isAbort ? "aborted" : "llm_error".
+   - isTimeout keeps the llm_error status (matching native's classifyLlmError) but the text
+     now says "模型响应超时" instead of the generic "模型调用失败".
+   - meta.lastText used the unfiltered errMsg while messages used the filtered text; both now
+     use the same string, so the LangChain "Troubleshooting URL" suffix no longer leaks into
+     meta.
+   - model is now a module-level `let` with setModel() for tests (agentNode was untestable
+     because it closed over the config singleton); agentNode is exported.
+
+Tests
+  - test/trace-emit.test.ts (9): all 7 failure prefixes classify as ok: false (including the
+    5 the workflow copy missed); sub-agent action/observation/stream-close are all silent;
+    endStreamThought emits stream-1-text and -thinking with done: true; a 5000-char argument
+    is truncated below 1000.
+  - test/workflow-agent-node.test.ts (6): AbortError -> aborted; a message containing
+    "aborted" without the name -> aborted; NodeTimeoutError -> llm_error with timeout wording;
+    401 -> llm_error with the generic wording; the Troubleshooting URL is stripped and
+    meta.lastText equals the message content; an already-aborted signal returns aborted
+    without calling the model.
+  - package.json: test:agent is a hard-coded file list, so both new files are added.
+    test:agent 174 pass (159 before + 9 + 6).
+
+Verification
+  - tsc --noEmit clean, eslint --max-warnings=0 clean, npm test 174/174.
+  - The 6 agentNode tests fail against the previous code (status was "llm_error" for an
+    AbortError) and pass after the change.
+  - Not verified: the frontend rendering of the closed thinking block and of the "已中断"
+    status (needs a running server and a real Ctrl-C); only the emitted event stream and the
+    returned status are covered.
+
+Notes for committing: git add -A src/trace.ts src/native/agent.ts src/workflow/graph.ts
+src/workflow/agent.ts test/trace-emit.test.ts test/workflow-agent-node.test.ts
+package.json commit_message.txt
+Do not commit mini-agent/.env (modified outside this change).

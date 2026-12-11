@@ -6,10 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { startServer, watchWindow, type UiServer, type UiEvent } from "../src/server.js";
 import { buildFileDiff } from "../src/ui/diffview.js";
+import { handle } from "../src/commands.js";
 import { captureConsole } from "../src/ui/capture.js";
 import { findCustomIcon } from "../src/ui/icon.js";
 import { deriveTitle } from "../src/server.js";
-import { say, emitTrace, debugTrace } from "../src/trace.js";
+import { say, emitTrace, debugTrace, uiContext } from "../src/trace.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-"));
 const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-out-"));
@@ -196,6 +197,77 @@ test("diff: showDiffs becomes an event and a sandboxed page", async () => {
   assert.match(String(page.headers["content-security-policy"]), /sandbox/);
   assert.equal((await request(ui, "GET", "/diff/nope")).status, 404);
   assert.equal((await request(ui, "GET", `/diff/${d.id}`, { cookie: null })).status, 403);
+  ev.close();
+});
+
+test("diffsummary: showDiffSummary becomes an event whose rows carry a per-file diff (clickable/foldable in the page)", async () => {
+  const ui = await boot(async (_s, _w, _i, env) => {
+    const a = buildFileDiff({ rel: "src/a.ts", abs: path.join(tmp, "src/a.ts"), binary: false, before: "a\nb\n", after: "a\nc\n", kind: "modified" });
+    const b = buildFileDiff({ rel: "src/b.ts", abs: path.join(tmp, "src/b.ts"), binary: false, before: "", after: "new\n", kind: "added" });
+    await env.showDiffSummary!([a, b]);
+    return "handled";
+  });
+  const ev = listen(ui);
+  await request(ui, "POST", "/api/input", { body: { text: "改两个文件" } });
+  const d = (await ev.waitFor((e) => e.t === "diffsummary")) as Extract<UiEvent, { t: "diffsummary" }>;
+
+  assert.equal(d.files.length, 2, "one row per changed file");
+  assert.deepEqual(d.files.map((f) => f.rel), ["src/a.ts", "src/b.ts"]);
+  assert.deepEqual(d.files.map((f) => f.kind), ["modified", "added"]);
+  assert.deepEqual(d.files.map((f) => [f.added, f.deleted]), [[1, 1], [1, 0]], "per-file +/- counts for the row");
+  // 每行自带 diff 正文：页面把它塞进 <details> 就能点击展开，不必再请求 /diff
+  assert.match(d.files[0].html, /<div class="hunk">@@ -1,2 \+1,2 @@<\/div>/);
+  assert.match(d.files[0].html, /<tr class="del">.*<td class="c">b<\/td>/);
+  assert.match(d.files[0].html, /<tr class="add">.*<td class="c">c<\/td>/);
+  assert.match(d.files[1].html, /<tr class="add">.*<td class="c">new<\/td>/);
+  ev.close();
+});
+
+test("diffsummary: code in the row is escaped, so a hostile path/content cannot inject markup into the page", async () => {
+  const ui = await boot(async (_s, _w, _i, env) => {
+    const d = buildFileDiff({
+      rel: 'src/<img src=x onerror=alert(1)>.ts', abs: path.join(tmp, "x.ts"), binary: false,
+      before: "", after: '<script>alert("pwn")</script>\n', kind: "added",
+    });
+    await env.showDiffSummary!([d]);
+    return "handled";
+  });
+  const ev = listen(ui);
+  await request(ui, "POST", "/api/input", { body: { text: "x" } });
+  const d = (await ev.waitFor((e) => e.t === "diffsummary")) as Extract<UiEvent, { t: "diffsummary" }>;
+  assert.doesNotMatch(d.files[0].html, /<script>/, "file content must not arrive as live markup");
+  assert.match(d.files[0].html, /&lt;script&gt;/);
+  ev.close();
+});
+
+test("diffsummary: handle() sends the interactive summary to the web UI instead of printing the terminal text summary", async () => {
+  const changes = [
+    { rel: "src/a.ts", abs: path.join(tmp, "src/a.ts"), binary: false, before: "a\nb\n", after: "a\nc\n", kind: "modified" as const },
+    { rel: "src/b.ts", abs: path.join(tmp, "src/b.ts"), binary: false, before: "x\n", after: "x\ny\nz\n", kind: "modified" as const },
+  ];
+  const said: string[] = [];
+  const ui = await boot(async (_s, _w, _i, env) => {
+    const ses = {
+      cwd: tmp, sessionId: "t",
+      fix: async () => ({
+        status: "ok", attempts: 1, log: "", changedFiles: ["src/a.ts", "src/b.ts"], produced: [],
+        rolledBack: false, warnings: [], answer: "done", elapsedMs: 1,
+        workspace: { changes: async () => changes },
+      }),
+    } as never;
+    await uiContext.run({ say: (t: string) => said.push(t), trace: () => {}, debug: () => {} }, () => handle(ses, "改两个文件", env));
+    return "handled";
+  });
+  const ev = listen(ui);
+  await request(ui, "POST", "/api/input", { body: { text: "改两个文件" } });
+  const d = (await ev.waitFor((e) => e.t === "diffsummary")) as Extract<UiEvent, { t: "diffsummary" }>;
+
+  assert.deepEqual(d.files.map((f) => f.rel), ["src/a.ts", "src/b.ts"]);
+  assert.deepEqual(d.files.map((f) => [f.added, f.deleted]), [[1, 1], [2, 0]]);
+  // 界面上只有一份摘要（可点击的那份），不再叠加终端的纯文本摘要
+  const text = said.join("\n");
+  assert.doesNotMatch(text, /变更摘要/, "the terminal text summary must not be printed in the web UI");
+  assert.doesNotMatch(text, /\/diff print/, "no /diff hint line either");
   ev.close();
 });
 

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { IGNORE, TEXT_EXT } from "../config.js";
+import { IGNORE, TEXT_EXT } from "../config/config.js";
 import { isSensitivePath } from "../guard.js";
 import { ToolCtx } from "./context.js";
 import { SearchHitCollector, recordSearchCollector, searchOptTag } from "./util.js";

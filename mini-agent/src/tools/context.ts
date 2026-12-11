@@ -30,6 +30,11 @@ export type ToolCtx = {
   approve?: ApproveFn;
   /** 本会话已授权的文件（用户选了 always） */
   approved: Set<string>;
+  /**
+   * 图引擎专用：审批节点已确认、但工具层 gate() 还会再判一次的操作（如 delete）。
+   * gate() 命中后立即删除，保证"一次批准只放行一次"，不会变成永久授权。
+   */
+  preApproved?: Set<string>;
   signal?: AbortSignal;
   /** 计划与工作笔记（update_plan / save_notes 读写它） */
   state: TaskState;

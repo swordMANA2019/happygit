@@ -4,7 +4,7 @@ import path from "node:path";
 import { client } from "../llm.js";
 import {
   CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, SUMMARY_MODEL, SUMMARY_PARALLEL, BG_COMPACT, extraBodyFor,
-} from "../config.js";
+} from "../config/config.js";
 import { truncateMiddle, withHeartbeat } from "../util.js";
 import type { TaskState } from "../taskstate.js";
 

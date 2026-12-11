@@ -202,41 +202,75 @@ function htmlLine(l: DiffLine): string {
   return `<tr class="${cls}"><td class="n">${l.a ?? ""}</td><td class="n">${l.b ?? ""}</td><td class="s">${l.t === " " ? "&nbsp;" : l.t}</td><td class="c">${body || "&nbsp;"}</td></tr>`;
 }
 
+/**
+ * 摘要里一个文件的行内 diff（HTML 片段，给 Web 界面用）：
+ * 和 renderHtml 里的正文同一套结构（.hunk + table），由页面套在 <details> 里实现点击折叠。
+ */
+export function renderFileDiffHtml(d: FileDiff): string {
+  if (d.change.binary) return `<div class="note">二进制文件，不显示内容</div>`;
+  if (!d.hunks.length) return `<div class="note">内容没有差异</div>`;
+  return d.hunks
+    .map((h) => `<div class="hunk">@@ -${h.oldStart},${h.oldLen} +${h.newStart},${h.newLen} @@</div><table>${h.lines.map(htmlLine).join("")}</table>`)
+    .join("");
+}
+
+/** 摘要数据：Web 界面用它渲染"每个文件一行、可点击展开"的变更摘要（终端仍用 renderSummary 的纯文本） */
+export type DiffSummaryRow = {
+  rel: string; kind: FileChange["kind"]; added: number; deleted: number; binary: boolean; html: string;
+};
+
+export function summaryRows(diffs: FileDiff[]): DiffSummaryRow[] {
+  return diffs.map((d) => ({
+    rel: d.change.rel, kind: d.change.kind, added: d.added, deleted: d.deleted,
+    binary: d.change.binary, html: renderFileDiffHtml(d),
+  }));
+}
+
 export function renderHtml(diffs: FileDiff[], title: string): string {
   const totalA = diffs.reduce((s, d) => s + d.added, 0);
   const totalD = diffs.reduce((s, d) => s + d.deleted, 0);
   const sections = diffs.map((d, i) => {
-    const kind = d.change.kind === "added" ? "新建" : d.change.kind === "deleted" ? "删除" : "修改";
+    const kindLabel = d.change.kind === "added" ? "A" : d.change.kind === "deleted" ? "D" : "M";
     const body = d.change.binary
-      ? `<div class="note">二进制文件，不显示内容</div>`
+      ? `<div class="content"><div class="note">二进制文件，不显示内容</div></div>`
       : d.hunks.length
-        ? d.hunks.map((h) => `<div class="hunk">@@ -${h.oldStart},${h.oldLen} +${h.newStart},${h.newLen} @@</div><table>${h.lines.map(htmlLine).join("")}</table>`).join("")
-        : `<div class="note">内容没有差异</div>`;
-    return `<details${diffs.length === 1 ? " open" : ""}><summary><span class="k k-${d.change.kind}">${kind}</span> <b>${esc(d.change.rel)}</b> <span class="a">+${d.added}</span> <span class="d">−${d.deleted}</span></summary>${body}</details>`;
+        ? `<div class="content">${d.hunks.map((h) => `<div class="hunk">@@ -${h.oldStart},${h.oldLen} +${h.newStart},${h.newLen} @@</div><table>${h.lines.map(htmlLine).join("")}</table>`).join("")}</div>`
+        : `<div class="content"><div class="note">内容没有差异</div></div>`;
+    return `<details${diffs.length === 1 ? " open" : ""}><summary><span class="k k-${d.change.kind}">${kindLabel}</span><span class="path">${esc(d.change.rel)}</span><span class="stat"><span class="a">+${d.added}</span> <span class="d">−${d.deleted}</span></span><span class="caret"></span></summary>${body}</details>`;
   });
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+*{box-sizing:border-box}
 body{font:14px/1.5 -apple-system,Segoe UI,sans-serif;margin:0;background:#1e1e1e;color:#d4d4d4}
-header{position:sticky;top:0;background:#252526;padding:10px 16px;border-bottom:1px solid #3c3c3c;display:flex;gap:12px;align-items:center}
-header button{background:#0e639c;color:#fff;border:0;padding:4px 10px;border-radius:3px;cursor:pointer}
 main{padding:12px 16px}
-details{margin:8px 0;border:1px solid #3c3c3c;border-radius:4px;background:#1e1e1e}
-summary{cursor:pointer;padding:8px 12px;background:#2d2d30;user-select:none}
-summary:hover{background:#37373d}
+details{margin:8px 0;border-bottom:1px solid #3c3c3c;overflow:hidden}
+details:last-child{border-bottom:none}
+summary{cursor:pointer;padding:6px 12px;user-select:none;display:flex;align-items:center;gap:6px;list-style:none;font:12px/1.35 Consolas,Menlo,monospace}
+summary::-webkit-details-marker{display:none}
+summary:hover{background:#2d2d30}
+details[open] summary{background:#252526}
+.k{flex:none;width:15px;text-align:center;border-radius:3px;font-weight:700;font-size:11px}
+.k-added{color:#4ec9b0;background:rgba(78,201,176,.16)}
+.k-deleted{color:#f48771;background:rgba(244,135,113,.16)}
+.k-modified{color:#dcdcaa;background:rgba(220,220,170,.16)}
+.path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+.stat{flex:none;font:11px/1.3 Consolas,Menlo,monospace;color:#888}
 .a{color:#4ec9b0}.d{color:#f48771}
-.k{font-size:12px;padding:1px 6px;border-radius:3px;background:#444}.k-added{background:#1d5f3a}.k-deleted{background:#7a2323}.k-modified{background:#5a4a12}
-.hunk{padding:2px 12px;background:#26303a;color:#8aa4bf;font:12px Consolas,monospace}
-table{border-collapse:collapse;width:100%;font:13px/1.45 Consolas,Menlo,monospace}
-td{padding:0 6px;vertical-align:top;white-space:pre-wrap;word-break:break-all}
-td.n{width:1%;text-align:right;color:#6e7681;user-select:none;white-space:nowrap}
-td.s{width:1%;user-select:none}
-tr.add{background:rgba(46,160,67,.18)}tr.add td.s{color:#4ec9b0}tr.add mark{background:rgba(46,160,67,.55);color:inherit}
-tr.del{background:rgba(248,81,73,.18)}tr.del td.s{color:#f48771}tr.del mark{background:rgba(248,81,73,.55);color:inherit}
-.note{padding:10px 12px;color:#888}
+.caret{flex:none;color:#888;margin-left:auto}
+.caret::before{content:'▸'}
+details[open] .caret::before{content:'▾'}
+.content{padding:0;background:#1e1e1e;overflow-x:auto;max-height:300px;overflow-y:auto}
+.note{padding:5px 10px;color:#888;font:12px/1.4 Consolas,Menlo,monospace}
+.hunk{padding:2px 10px;color:#8aa4bf;background:#252526;font:11.5px/1.35 Consolas,Menlo,monospace;border-top:1px solid #3c3c3c}
+table{border-collapse:collapse;width:100%;font:12px/1.3 Consolas,Menlo,monospace}
+td{padding:0 3px;vertical-align:top;white-space:pre;word-break:break-word;line-height:1.25}
+td.n{width:1%;text-align:right;color:#6e7681;user-select:none;opacity:.7}
+td.s{width:1%;text-align:center;user-select:none}
+tr.add{background:rgba(46,160,67,.13)}tr.add td.s{color:#4ec9b0}
+tr.del{background:rgba(248,81,73,.13)}tr.del td.s{color:#f48771}
+tr.ctx{color:#888}
+mark{background:rgba(220,220,170,.4);color:inherit;border-radius:2px;padding:0 1px}
 </style></head><body>
-<header><b>${esc(title)}</b><span>${diffs.length} 个文件</span><span class="a">+${totalA}</span><span class="d">−${totalD}</span>
-<button onclick="document.querySelectorAll('details').forEach(d=>d.open=true)">全部展开</button>
-<button onclick="document.querySelectorAll('details').forEach(d=>d.open=false)">全部折叠</button></header>
-<main>${sections.join("\n")}</main></body></html>`;
+<main>${sections.map(s => s).join("\n")}</main></body></html>`;
 }
 
 /* =========================== 打开外部查看器 =========================== */

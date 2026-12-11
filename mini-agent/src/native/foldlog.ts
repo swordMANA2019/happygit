@@ -1,6 +1,6 @@
 import { debugTrace } from "../trace.js";
 import { msgSize, type Msg } from "../util.js";
-import { CONTEXT_CHAR_BUDGET } from "../config.js";
+import { CONTEXT_CHAR_BUDGET } from "../config/config.js";
 
 /**
  * 调试用：记录"历史什么时候、被折叠/压缩了什么"，写进后端日志 react-<对话>.log（带时间戳；界面和终端都看不到）。

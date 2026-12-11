@@ -1,4 +1,4 @@
-import {CONTEXT_CHAR_BUDGET, EARLY_FOLD_RATIO} from "../config.js"
+import {CONTEXT_CHAR_BUDGET, EARLY_FOLD_RATIO} from "../config/config.js"
 import {msgSize, Msg} from "../util.js"
 import type { ToolCtx } from "../tools/context.js";
 import {getFoldTracker, getOrBuildCallMeta} from "../tools/util.js"

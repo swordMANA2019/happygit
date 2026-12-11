@@ -2,25 +2,25 @@ import OpenAI from "openai";
 import {
   client, toolsFor, buildSystemPrompt, READ_TOOL_NAMES, type AgentMode,
 } from "../llm.js";
-import type { PptBridge } from "@mini-agent/ppt-sdk";
+
 import { JobManager } from "../tools/jobs.js";
 import { dispatchTool, WRITE_SET, PPT_WRITE_SET } from "../tools/dispatch.js";
 import { foldOldWrites, foldOldToolOutputs, compactMessages} from "./context_manager.js";
 import { watchFold } from "./foldlog.js";
-import type { McpManager } from "../mcp.js";
+
 import type { ToolCtx } from "../tools/context.js";
-import type { AgentStatus, AgentResult, AgentOpts } from "../type.js";
+import type { AgentStatus, AgentResult, NativeOpts } from "../type.js";
 import {
   MAX_STEPS, TOOL_OUTPUT_CAP, LLM_MAX_RETRIES, LLM_TIMEOUT_MS, CONTEXT_CHAR_BUDGET,
   LLM_FIRST_TOKEN_MS, LLM_IDLE_MS, LLM_TOTAL_MS, LLM_STREAM, HEARTBEAT_MS, THINK_MAX_CHARS, extraBodyFor, autoThinkingOff, disableAutoThinking, EARLY_FOLD_RATIO,
-} from "../config.js";
+} from "../config/config.js";
 import { stats } from "../stats.js";
 import { classifyLlmError } from "../errors.js";
 import { sleep, truncateMiddle, fmtSecs, withHeartbeat, msgSize} from "../util.js";
 import { Workspace } from "../workspace.js";
 import { repairMessages } from "./memory.js";
-import { emptyState, renderStateBlock, type TaskState } from "../taskstate.js";
-import { emitTrace } from "../trace.js";
+import { emptyState, renderStateBlock} from "../taskstate.js";
+import { emitTrace, isFailedObservation } from "../trace.js";
 import { classifyCommand } from "../checks.js";
 
 type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
@@ -29,16 +29,6 @@ type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
  * 类型：AgentStatus / AgentResult / AgentOpts 是各引擎共用的，定义在 ../type.ts；这里只加 native 引擎自己的参数
  * ========================================================================= */
 
-export type NativeOpts = AgentOpts & {
-  /** 后台任务管理器（Session 持有，跨回合保留）；不传则用进程级的共享实例 */
-  jobs?: JobManager;
-  /** 外部工具（MCP）；仅 agent 模式生效 */
-  mcp?: McpManager;
-  /** PowerPoint 桥接（Session 持有）；传了才会给模型 PPT 工具。子 Agent 不用 */
-  ppt?: PptBridge;
-  /** 子 Agent：只读、不能再 delegate、不向终端打印过程 */
-  sub?: boolean;
-};
 
 let sharedJobs: JobManager | null = null;
 const defaultJobs = () => (sharedJobs ??= new JobManager());
@@ -48,8 +38,7 @@ const defaultJobs = () => (sharedJobs ??= new JobManager());
  * 单个工具怎么执行见 tools/dispatch.ts（dispatchTool）
  * ========================================================================= */
 
-/** 工具返回里表示"这次调用没成功"的开头（界面里把这条观察标红） */
-const FAILED_OBSERVATION = /^\[(工具错误|参数错误|已拒绝|命令失败|命令已被终止|未知工具|已中断)/;
+/** 工具返回里表示"这次调用没成功"的开头（界面里把这条观察标红）——定义在 ../trace.ts，两个引擎共用 */
 
 /** 互不依赖、可以同一轮并发执行的调用：纯读 + 子 Agent */
 const PARALLEL_SET = new Set<string>([...READ_TOOL_NAMES, "delegate"]);
@@ -439,6 +428,8 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
       if (signal?.aborted) return result("aborted", lastText || "已中断");
 
       await watchFold(messages, `步骤 ${step}`, () => {
+        const total = messages.reduce((s, m) => s + msgSize(m), 0);
+        if (total < CONTEXT_CHAR_BUDGET * 2) return 0;
         foldOldWrites(messages, ctx);
         foldOldToolOutputs(messages, ctx);
         compactMessages(messages, ctx);
@@ -527,7 +518,7 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
       calls.forEach((tc, i) => {
         toolCalls++;
         const r = results[i];
-        if (!opts.sub) emitTrace({ kind: "observation", step, id: tc.id, name: tc.function.name, text: r, ok: !FAILED_OBSERVATION.test(r) });
+        if (!opts.sub) emitTrace({ kind: "observation", step, id: tc.id, name: tc.function.name, text: r, ok: !isFailedObservation(r) });
         messages.push({ role: "tool", tool_call_id: tc.id, content: truncateMiddle(r, TOOL_OUTPUT_CAP) });
         if ([...seen.values()].some((v) => v >= 5)) stuck = true;
       });

@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { HEARTBEAT_MS } from "./config.js";
+import { HEARTBEAT_MS } from "./config/config.js";
 
 export type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
@@ -31,7 +31,9 @@ export function fmtSecs(ms: number): string {
  * 慢操作的进度提示：fn 运行期间，每隔 HEARTBEAT_MS 打印一行"仍在进行"。
  * 没有它，终端在验证/评审/整理历史这些阶段会长时间没有任何输出，看起来像卡死。
  */
-export async function withHeartbeat<T>(label: string, fn: () => Promise<T>, opts: { quiet?: boolean; intervalMs?: number } = {}): Promise<T> {
+export async function withHeartbeat<T>(
+  label: string, fn: () => Promise<T>,
+  opts: { quiet?: boolean; intervalMs?: number } = {}): Promise<T> {
   if (opts.quiet) return fn();
   const t0 = Date.now();
   const timer = setInterval(() => console.log(`⏳ ${label}…（已 ${fmtSecs(Date.now() - t0)}）`), opts.intervalMs ?? HEARTBEAT_MS);

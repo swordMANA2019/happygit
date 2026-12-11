@@ -2,7 +2,11 @@ import type { Msg } from "./util.js";
 import type { AgentMode } from "./llm.js";
 import type { Workspace } from "./workspace.js";
 import type { ApproveFn } from "./tools/context.js";
+import type { FileOp } from "./policy.js";
 import type { TaskState } from "./taskstate.js";
+import type { PptBridge } from "@mini-agent/ppt-sdk";
+import type { McpManager } from "./mcp.js";
+import { JobManager } from "./tools/jobs.js";
 
 /**
  * 多引擎架构的公共契约。
@@ -24,7 +28,28 @@ export type AgentStatus =
   | "max_steps"  // 步数耗尽
   | "stuck"      // 反复做同一件事，强制终止
   | "llm_error"  // LLM 不可用（鉴权/额度/网络，重试后仍失败）
-  | "aborted";   // 用户中断
+  | "aborted"    // 用户中断
+  | "awaiting_approval"; // 图在审批节点挂起，等调用方用 resumeAgent(threadId, verdict) 恢复
+
+/**
+ * 审批挂起时交给调用方的载荷：哪些写操作在等确认。
+ * 调用方据此展示审批 UI，拿到决定后调 resumeAgent(threadId, verdict) 让图继续。
+ */
+export type ApprovalRequest = {
+  kind: "approval";
+  /** 待确认的工具调用（name + 原始参数） */
+  tools: Array<{ name: string; args: unknown }>;
+  /**
+   * 与 native 完全同源的待审批文件操作（policy.classify 的产物）。
+   * 调用方可以直接把它交给 ApproveFn 展示 diff / 风险，无需自己再解析工具参数。
+   */
+  ops: FileOp[];
+  /** 给用户看的一句话说明 */
+  message: string;
+};
+
+/** 用户对审批的决定（与 native 的 Approval 语义一致） */
+export type ApprovalVerdict = "approved" | "rejected" | "always";
 
 /**
  * 最近一次写入之后模型自己运行过的"有意义的命令"（排除 cat/ls 之类）：数量、最后一条是否成功、命令文本。
@@ -46,6 +71,13 @@ export type AgentResult = {
   workspace: Workspace;
   /** 本次成功改动 PowerPoint 的次数（ppt_edit / ppt_open / ppt_save / ppt_lint fix）；改动在 PowerPoint 里，不在项目文件里 */
   pptEdits?: number;
+  /**
+   * 本次运行的图线程 id。status === "awaiting_approval" 时用它调 resumeAgent(threadId, verdict) 恢复。
+   * 只有支持挂起/恢复的引擎（workflow）会填。
+   */
+  threadId?: string;
+  /** status === "awaiting_approval" 时：等确认的写操作 */
+  approval?: ApprovalRequest;
 };
 
 /** 引擎无关的运行参数；各引擎在此基础上加自己的（例如 native 的 jobs / mcp / ppt / sub） */
@@ -79,4 +111,15 @@ export type AgentOpts = {
    * 各引擎各自落实：native 改请求参数 + 系统提示，workflow 用它的 deepThink，cursor 后端只能在提示里要求。
    */
   deepThink?: boolean;
+};
+
+export type NativeOpts = AgentOpts & {
+  /** 后台任务管理器（Session 持有，跨回合保留）；不传则用进程级的共享实例 */
+  jobs?: JobManager;
+  /** 外部工具（MCP）；仅 agent 模式生效 */
+  mcp?: McpManager;
+  /** PowerPoint 桥接（Session 持有）；传了才会给模型 PPT 工具。子 Agent 不用 */
+  ppt?: PptBridge;
+  /** 子 Agent：只读、不能再 delegate、不向终端打印过程 */
+  sub?: boolean;
 };

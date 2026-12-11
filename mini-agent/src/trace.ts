@@ -39,6 +39,15 @@ export type TraceEvent = {
   done?: boolean;
 };
 
+/**
+ * 工具返回里表示"这次调用没成功"的开头（界面里把这条观察标红）。
+ * native 与 workflow 两个引擎共用这一份，避免各写一套导致判定漂移。
+ */
+export const FAILED_OBSERVATION = /^\[(工具错误|参数错误|已拒绝|命令失败|命令已被终止|未知工具|已中断)/;
+
+/** 工具返回是否算失败（observation 的 ok 字段） */
+export const isFailedObservation = (text: string): boolean => FAILED_OBSERVATION.test(text);
+
 export type UiContext = {
   trace(ev: TraceEvent): void;
   say(text: string): void;
@@ -70,6 +79,69 @@ export function emitTrace(ev: TraceEvent): void {
   const c = uiContext.getStore();
   if (c) c.trace(ev);
   else console.log(formatTrace(ev));
+}
+
+/* ================= 引擎侧的统一发射器 ================= */
+
+/** action 里参数文本的上限：write_file 传大段源码时不要把整个文件推到前端 */
+const ACTION_ARGS_CAP = 400;
+
+/**
+ * 子 Agent（delegate 起的只读子图）的 trace 不该混进主对话：
+ * 它的思考/工具调用/观察对用户是噪音，结论由 delegate 工具自己带回。
+ * 两个引擎都通过 depth 判断（主图 0，子图 ≥1）。
+ */
+export const isSubAgent = (depth: unknown): boolean => Number(depth ?? 0) > 0;
+
+/** 参数对象 → 一行可读文本，超长截断 */
+export function formatActionArgs(args: unknown): string {
+  let text: string;
+  try {
+    text = JSON.stringify(args ?? {});
+  } catch {
+    text = String(args);
+  }
+  return text.length > ACTION_ARGS_CAP ? text.slice(0, ACTION_ARGS_CAP) + " …" : text;
+}
+
+/**
+ * 一次工具调用的 action：模型决定调用工具时发，参数截断后作为 text。
+ * 子 Agent 静默。observation 由 emitToolObservation 单独发（工具执行完之后）。
+ */
+export function emitToolAction(
+  depth: unknown,
+  step: number,
+  call: { id?: string; name: string; args?: unknown },
+): void {
+  if (isSubAgent(depth)) return;
+  emitTrace({
+    kind: "action",
+    step,
+    id: call.id,
+    name: call.name,
+    text: formatActionArgs(call.args),
+  });
+}
+
+/**
+ * 一次工具调用的 observation：工具执行完之后发，ok 按失败前缀判定（与 native 一致）。
+ * 子 Agent 静默。action 由 emitToolAction 单独发，两者各发一次，不要重复。
+ */
+export function emitToolObservation(
+  depth: unknown,
+  step: number,
+  call: { id?: string; name: string },
+  result: string,
+): void {
+  if (isSubAgent(depth)) return;
+  emitTrace({
+    kind: "observation",
+    step,
+    id: call.id,
+    name: call.name,
+    text: result,
+    ok: !isFailedObservation(result),
+  });
 }
 
 /** 用户可见的输出。界面里只有它和 ReAct 过程会显示；其它 console.* 都进后端日志 */

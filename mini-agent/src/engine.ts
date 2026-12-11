@@ -1,9 +1,9 @@
 import OpenAI from "openai";
 import path from "node:path";
-import { runAgent } from "./native/agent.js";
+import { runAgentTask } from "./agent-engine.js";
 import { buildContext } from "./context.js";
 import crypto from "node:crypto";
-import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS } from "./config.js";
+import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS } from "./config/config.js";
 import type { ApproveFn } from "./tools/context.js";
 import { ensureManifest, type Manifest } from "./probe.js";
 import { runCritic, shouldSkipCritic } from "./critic.js";
@@ -19,6 +19,7 @@ import type { PptBridge } from "@mini-agent/ppt-sdk";
 import { snapshotTree, producedFiles } from "./snapshot.js";
 import { resetStats, stats } from "./stats.js";
 import { discoverSkills, skillVerifiers, type Skill } from "./skills.js";
+import {AGENT_KEEP_ON_FAIL} from "./config/env.js";
 
 type Msg = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
@@ -171,7 +172,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
   const model = opts.model ?? MODEL;
   const sessionId = opts.sessionId ?? crypto.randomBytes(8).toString("hex");
   const approved = opts.approved ?? new Set<string>();
-  const keepOnFail = opts.keepOnFail ?? process.env.AGENT_KEEP_ON_FAIL === "1";
+  const keepOnFail = opts.keepOnFail ?? AGENT_KEEP_ON_FAIL;
   const maxRetriesCfg = autoRetry ? MAX_RETRIES : 1;
 
   const ws = new Workspace(root);
@@ -299,7 +300,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
       if (signal?.aborted) return finish("aborted");
 
       stats().enter("主循环");
-      const r = await runAgent(prompt, ctx, {
+      const r = await runAgentTask(prompt, ctx, {
         root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo,
         task, approve: opts.approve, approved, beforeWrite, state: opts.state,
         jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,
@@ -421,7 +422,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
         }
         stats().enter("自测");
         console.log(`\n🧪 ${passedCount > 0 ? "验证器只有静态检查" : "没有可用的自动验证器"}，进入行为验证（模型自己设计检查并真正运行，最多 ${VERIFY_TURN_STEPS} 步）…`);
-        const st = await runAgent(VERIFY_PROMPT, ctx, {
+        const st = await runAgentTask(VERIFY_PROMPT, ctx, {
           root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo, maxSteps: VERIFY_TURN_STEPS,
           task, approve: opts.approve, approved, state: opts.state,
           jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,

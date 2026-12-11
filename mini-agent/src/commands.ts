@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { ALWAYS_STATS, VISION_MODEL, BACKEND, resolveModel } from "./config.js";
+import { ALWAYS_STATS, VISION_MODEL, BACKEND, resolveModel } from "./config/config.js";
 import { PptWatcher, formatApplyResult } from "@mini-agent/ppt-sdk";
 import { pptAvailable, pptErr } from "./tools/ppt.js";
 import { Session } from "./session.js";
@@ -30,6 +30,8 @@ const RETIRED = /^\/(fix|edit|diag)\s+/i;
  */
 export type CommandEnv = {
   showDiffs?: (diffs: FileDiff[], title: string) => Promise<void>;
+  /** Web 界面：任务结束后用"每个文件可点击展开"的摘要替代终端里的纯文本摘要 */
+  showDiffSummary?: (diffs: FileDiff[]) => Promise<void>;
 };
 
 /* ---- 展示 ---- */
@@ -159,7 +161,7 @@ async function handleDiff(ses: Session, arg: string, env: CommandEnv = {}): Prom
 
 /* ---- 单条输入的处理（REPL 与单次调用共用） ---- */
 
-export async function handle(ses: Session, input: string): Promise<void> {
+export async function handle(ses: Session, input: string, env: CommandEnv = {}): Promise<void> {
   let forced: Branch | null = null;
   let body = input;
   const retired = RETIRED.exec(input);
@@ -192,8 +194,14 @@ export async function handle(ses: Session, input: string): Promise<void> {
   const res = await ses.fix(body);
   sayWithLog(describe(res), res.log);
   if (res.changedFiles.length && !res.rolledBack) {
-    const summary = renderSummary(buildDiffs(await res.workspace.changes()));
-    if (summary) say(`\n${summary}`);
+    const diffs = buildDiffs(await res.workspace.changes());
+    // Web 界面：摘要的每一行可点击展开 diff（替代纯文本摘要，避免同一份信息出现两遍）
+    // 终端：仍是原来的纯文本摘要 + /diff 提示
+    if (env.showDiffSummary && diffs.length) await env.showDiffSummary(diffs);
+    else {
+      const summary = renderSummary(diffs);
+      if (summary) say(`\n${summary}`);
+    }
   }
   // 耗时统计：任务超过 20 秒才显示（AGENT_STATS=1 则总是显示），回答"时间花在哪了"
   if (res.timing && (ALWAYS_STATS || res.elapsedMs > 20_000)) console.log(`\n${res.timing}`);

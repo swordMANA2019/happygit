@@ -22,7 +22,7 @@ const { pptCustomTools } = await import("../src/backend/cursor-ppt.js");
 const { uiContext } = await import("../src/trace.js");
 const { Workspace } = await import("../src/workspace.js");
 const { Session } = await import("../src/session.js");
-const { normalizeCursorModel, INITIAL_MODEL, BACKEND } = await import("../src/config.js");
+const { normalizeCursorModel, INITIAL_MODEL, BACKEND } = await import("../src/config/config.js");
 const { FakePpt, slide, textbox } = await import("../packages/ppt-sdk/test/helpers.js");
 
 const tmp = (p = "cursor-") => fs.mkdtempSync(path.join(os.tmpdir(), p));

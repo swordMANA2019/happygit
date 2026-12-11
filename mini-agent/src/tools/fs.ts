@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { IGNORE } from "../config.js";
+import { IGNORE } from "../config/config.js";
 import { resolvePath, isSensitivePath, isUnderAny, type ResolveResult } from "../guard.js";
 import { classify, decide, type FileOp } from "../policy.js";
 import { autoAllowed } from "../ui/confirm.js";
@@ -57,7 +57,11 @@ export async function resolveForRead(ctx: ToolCtx, p: unknown): Promise<ResolveR
  * 返回 null 表示放行；返回字符串则是"拒绝原因"，作为观察交还给模型。
  */
 async function gate(ctx: ToolCtx, op: FileOp): Promise<string | null> {
-  const d = decide(op, ctx.approved);
+  // 图引擎的审批节点可能已经就这次操作问过用户：把一次性授权交给 decide()，
+  // 由 decide() 在 deny 判定之后决定是否放行（deny 永远优先，不会被授权越过）。
+  const d = decide(op, ctx.approved, ctx.preApproved);
+  // 一次性授权用完即删，避免变成永久放行
+  ctx.preApproved?.delete(op.resolved.abs);
   if (d.verdict === "allow") return null;
   if (d.verdict === "deny") return `[已拒绝] ${d.why}`;
 

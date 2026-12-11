@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { IGNORE } from "./config.js";
+import { IGNORE } from "./config/config.js";
 
 /**
  * 目录快照：记录"任务前后项目里哪些文件变了"。

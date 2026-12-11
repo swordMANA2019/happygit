@@ -142,11 +142,12 @@
     return p;
   }
 
-  function newThought(p, ts) {
+  function newThought(p, ts, label) {
     const item = mk("div", "item thought live");
     const head = mk("div", "th-head");
     const tdur = mk("span", "tdur", "");
-    head.append(mk("span", "ico", "◌"), mk("span", "lbl", "思考"), tdur);
+    // thought 平时不带 name；带了就是分类标签（如"状态"），用来区分模型思考与运行状态
+    head.append(mk("span", "ico", "◌"), mk("span", "lbl", label || "思考"), tdur);
     const body = mk("div", "th-body");
     const text = document.createTextNode("");
     body.appendChild(text);
@@ -191,12 +192,16 @@
         if (ev.id && (ev.append || ev.done)) {
           const key = "t:" + ev.id;
           let t = p.byId.get(key);
-          if (!t) { if (ev.done && !ev.text) break; t = newThought(p, ts); p.byId.set(key, t); }
-          if (ev.text) appendThought(t, ev.text);
+          if (!t) { if (ev.done && !ev.text) break; t = newThought(p, ts, ev.name); p.byId.set(key, t); }
+          if (ev.text) {
+            // append:false 是"状态覆盖"（如"正在调用模型…已等待 20s"），原地替换而不是越堆越长
+            if (ev.append) appendThought(t, ev.text);
+            else { t.text.replaceData(0, t.text.length, ev.text); t.body.scrollTop = t.body.scrollHeight; }
+          }
           if (ev.done) { finishThought(p, t, ts); p.st.textContent = "处理中…"; }
-          else p.st.textContent = "思考中…";
+          else p.st.textContent = ev.text || "思考中…";
         } else if (ev.text || ev.detail) {                       // 一次给全的思考（native 后端）
-          const t = newThought(p, ts);
+          const t = newThought(p, ts, ev.name);
           appendThought(t, ev.text || "");
           if (ev.detail) { const det = mk("div", "th-detail", ev.detail); t.item.appendChild(det); }
           finishThought(p, t, ts);
@@ -366,17 +371,111 @@
         if (card) { card.classList.add("done"); card.querySelectorAll("button,input").forEach((x) => (x.disabled = true)); v.asks.delete(ev.id); }
         break;
       }
-      case "diff": {
+      case "diffsummary": {
+        // 变更摘要：每个文件一行，点击整行就地展开/折叠 diff（不用再敲 /diff）
+        const rows = ev.files || [];
+        const totalA = rows.reduce((s, r) => s + r.added, 0);
+        const totalD = rows.reduce((s, r) => s + r.deleted, 0);
         const card = document.createElement("div");
-        card.className = "card diff";
-        const t = document.createElement("div");
-        t.className = "title";
-        t.textContent = ev.title + "（" + ev.files + " 个文件）";
-        const f = document.createElement("iframe");
-        f.setAttribute("sandbox", "allow-scripts");
-        f.src = "/diff/" + ev.id;
-        card.append(t, f);
+        card.className = "card diff-summary";
+
+        const head = mk("div", "ds-head");
+        head.append(
+          mk("span", "ds-title", `变更摘要：${rows.length} 个文件`),
+          document.createTextNode("\u00A0\u00A0"),
+          mk("span", "ds-add", `+${totalA}`),
+          document.createTextNode(" "),
+          mk("span", "ds-del", `−${totalD}`),
+        );
+
+        const list = mk("div", "ds-list");
+        rows.forEach((r, i) => {
+          const d = document.createElement("details");
+          d.className = "ds-file";
+          const sum = document.createElement("summary");
+          sum.append(
+            mk("span", "ds-idx", `${i + 1}.`),
+            mk("span", `ds-kind ds-kind-${r.kind}`, r.kind === "added" ? "A" : r.kind === "deleted" ? "D" : "M"),
+            mk("span", "ds-path", r.rel),
+            mk("span", "ds-stat-inline", ""),  // 占位，下面分别添加带颜色的元素
+          );
+          // 在 ds-stat-inline 里添加带颜色的统计数字
+          const statInline = sum.querySelector(".ds-stat-inline");
+          statInline.append(
+            mk("span", "ds-add", `+${r.added}`),
+            document.createTextNode(" "),
+            mk("span", "ds-del", `−${r.deleted}`),
+          );
+          sum.append(mk("span", "ds-caret", ""));
+          const body = mk("div", "ds-body");
+          body.innerHTML = r.html;   // 服务端已用 esc() 转义过路径与代码内容
+          d.append(sum, body);
+          list.append(d);
+        });
+
+        const foot = mk("div", "ds-foot", "点击文件名展开/折叠 diff　·　并排高亮：/diff　·　直接打印：/diff print");
+        card.append(head, list, foot);
         add(v, card);
+        break;
+      }
+      case "diff": {
+        // 如果有 summary 数据，显示变更摘要；否则显示 iframe
+        if (ev.summary && ev.summary.length) {
+          const rows = ev.summary;
+          const totalA = rows.reduce((s, r) => s + r.added, 0);
+          const totalD = rows.reduce((s, r) => s + r.deleted, 0);
+          const card = document.createElement("div");
+          card.className = "card diff-summary";
+
+          const head = mk("div", "ds-head");
+          head.append(
+            mk("span", "ds-title", `变更摘要：${rows.length} 个文件`),
+            document.createTextNode("\u00A0\u00A0"),
+            mk("span", "ds-add", `+${totalA}`),
+            document.createTextNode(" "),
+            mk("span", "ds-del", `−${totalD}`),
+          );
+
+          const list = mk("div", "ds-list");
+          rows.forEach((r, i) => {
+            const d = document.createElement("details");
+            d.className = "ds-file";
+            const sum = document.createElement("summary");
+            sum.append(
+              mk("span", "ds-idx", `${i + 1}.`),
+              mk("span", `ds-kind ds-kind-${r.kind}`, r.kind === "added" ? "A" : r.kind === "deleted" ? "D" : "M"),
+              mk("span", "ds-path", r.rel),
+              mk("span", "ds-stat-inline", ""),
+            );
+            const statInline = sum.querySelector(".ds-stat-inline");
+            statInline.append(
+              mk("span", "ds-add", `+${r.added}`),
+              document.createTextNode(" "),
+              mk("span", "ds-del", `−${r.deleted}`),
+            );
+            sum.append(mk("span", "ds-caret", ""));
+            const body = mk("div", "ds-body");
+            body.innerHTML = r.html;
+            d.append(sum, body);
+            list.append(d);
+          });
+
+          const foot = mk("div", "ds-foot", "点击文件名展开/折叠 diff");
+          card.append(head, list, foot);
+          add(v, card);
+        } else {
+          // 没有 summary 数据，显示 iframe（兼容旧版本）
+          const card = document.createElement("div");
+          card.className = "card diff";
+          const t = document.createElement("div");
+          t.className = "title";
+          t.textContent = ev.title + "（" + ev.files + " 个文件）";
+          const f = document.createElement("iframe");
+          f.setAttribute("sandbox", "allow-scripts");
+          f.src = "/diff/" + ev.id;
+          card.append(t, f);
+          add(v, card);
+        }
         break;
       }
       case "busy": v.busy = ev.busy; if (!ev.busy) finishProc(v, ev.ts); if (v.id === active) refreshChrome(); break;
