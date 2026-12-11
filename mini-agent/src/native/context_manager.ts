@@ -1,9 +1,8 @@
 import {CONTEXT_CHAR_BUDGET, EARLY_FOLD_RATIO} from "../config/config.js"
 import {msgSize, Msg} from "../util.js"
 import type { ToolCtx } from "../tools/context.js";
-import {getFoldTracker, getOrBuildCallMeta} from "../tools/util.js"
+import {getFoldTracker, getOrBuildCallMeta, OMITTED_TAG_PREFIX, EDIT_FACT_RE, lineCount, outlineHint} from "../tools/util.js"
 import type {FileMemory} from "../tools/util.js"
-import {OMITTED_TAG_PREFIX} from "../tools/util.js"
 
 // ============================================================================
 // 1. STATE TYPES & HELPERS (Attach `fileMemories` to your ToolCtx or session)
@@ -55,11 +54,54 @@ function buildContextReceipt(mem: FileMemory): string {
   }
 
   return [
-    `[文件上下文回执 | 路径: ${mem.relPath} | 总行数: ${mem.totalLines}]`,
+    `[文件上下文回执 | 路径: ${mem.relPath} | 总行数: ${mem.totalLines}${mem.stale ? " | 已修改：更早读到的内容和行号已过时" : ""}]`,
     `阅读覆盖与结构索引：`,
     ...rows,
-    `提示：禁止重复读取 [已读取] 区间（除非文件已被修改或正在编辑该行）；如需后续内容请仅针对 [未读取] 区间调用 read_file。`,
+    mem.stale
+      ? `提示：[已读取] 只指修改后看过的区间；编辑其它区间前先 read_file 获取当前内容。`
+      : `提示：禁止重复读取 [已读取] 区间；如需后续内容请仅针对 [未读取] 区间调用 read_file。`,
   ].join("\n");
+}
+
+/** 参数字段超过这个长度才折叠；短字段原样保留——它们就是"改了什么"最好的记录 */
+const FOLD_FIELD_MIN = 500;
+
+const omitted = (text: string) => `${OMITTED_TAG_PREFIX}${text} />`;
+
+/** tool_call_id -> 工具结果文本（折叠 edit_file 参数时从结果里取"一行事实"） */
+const toolResults = (messages: Msg[]) =>
+  new Map((messages as any[]).filter((m) => m.role === "tool").map((m) => [m.tool_call_id, String(m.content ?? "")]));
+
+/**
+ * 原地折叠一次工具调用的大参数，返回是否改动。折叠文本都带 OMITTED_TAG_PREFIX：模型照抄进写文件会被拦截。
+ *  - edit_file：替身里写明"一行事实"（几行 → 几行、新内容在哪几行；与工具结果第一行一致，见 tools/util.ts 的 editFact）
+ *  - write_file：行数 + 结构索引；之后又被 edit_file 改过时提醒先重读
+ *  - 其它（如 save_notes）：只留长度
+ */
+function foldCallArgs(name: string, a: any, mem: FileMemory | undefined, result: string | undefined): boolean {
+  if (name === "edit_file") {
+    let fact = (result && EDIT_FACT_RE.exec(result)?.[0])
+      || `${a.path ?? "?"}：${lineCount(String(a.old_text ?? ""))} 行 → ${lineCount(String(a.new_text ?? ""))} 行`;
+    let changed = false;
+    for (const [k, label] of [["new_text", "改动后"], ["old_text", "改动前"]] as const) {
+      if (typeof a[k] !== "string" || a[k].length <= FOLD_FIELD_MIN) continue;
+      a[k] = omitted(`${label}的 ${lineCount(a[k])} 行已折叠${fact ? `｜${fact}；需要时 read_file 该区间` : ""}`);
+      fact = "";                                   // 事实只写一次
+      changed = true;
+    }
+    return changed;
+  }
+  if (name === "write_file") {
+    if (typeof a.content !== "string" || a.content.length <= FOLD_FIELD_MIN) return false;
+    const reread = mem?.stale ? "；之后又被 edit_file 改过，编辑前先 read_file 目标区间" : "，无需重新 read_file";
+    a.content = omitted(`已折叠 ${a.content.length} 字符：已写入磁盘${mem ? `（共 ${mem.totalLines} 行）` : ""}${reread}${outlineHint(mem)}`);
+    return true;
+  }
+  let changed = false;
+  for (const k of ["content", "old_text", "new_text"]) {
+    if (typeof a[k] === "string" && a[k].length > FOLD_FIELD_MIN) { a[k] = omitted(`已折叠 ${a[k].length} 字符`); changed = true; }
+  }
+  return changed;
 }
 
 
@@ -71,14 +113,15 @@ function buildContextReceipt(mem: FileMemory): string {
  */
 export function foldOldWrites(
   messages: Msg[],
-  ctx?: ToolCtx, // Pass `ctx` so we can mark modified files in FileMemory
+  ctx?: ToolCtx, // Pass `ctx` so folded write_file args can show the file's outline
   budget = CONTEXT_CHAR_BUDGET,
   keepRecentTurns = 3
 ): number {
-  let total = messages.reduce((s, m) => s + msgSize(m), 0);
+  const total = messages.reduce((s, m) => s + msgSize(m), 0);
   if (total < budget * EARLY_FOLD_RATIO) return 0;
 
   const tracker = ctx ? getFoldTracker(ctx) : undefined;
+  const results = toolResults(messages);
   const turns = messages.map((m, i) => ((m as any).tool_calls?.length ? i : -1)).filter((i) => i >= 0);
   const old = turns.slice(0, Math.max(turns.length - keepRecentTurns, 0));
   let folded = 0;
@@ -89,38 +132,11 @@ export function foldOldWrites(
       if (name !== "write_file" && name !== "edit_file") continue;
       const raw: string = tc.function?.arguments ?? "";
       if (raw.length < 1200) continue;
-
       try {
         const a = JSON.parse(raw);
-        const filePath: string | undefined = a.path ?? a.file_path ?? a.p;
-
-        const mem = filePath && tracker ? tracker.fileMemories.get(filePath) : undefined;
-        for (const k of ["content", "old_text", "new_text"]) {
-          if (typeof a[k] === "string" && a[k].length > 500) {
-            if (name === "write_file" && k === "content" && mem) {
-              const outlineHint =
-                mem.outline.size > 0
-                  ? `\n结构索引：\n${Array.from(mem.outline.values())
-                      .slice(0, 15)
-                      .map((s) => `  ${s}`)
-                      .join("\n")}`
-                  : "";
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘（共 ${mem.totalLines} 行），无需重新 read_file${outlineHint}]`;
-            } else {
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘；仅在后续仍需修改该文件且忘记具体行号时，才分段 read_file]`;
-            }
-            a[k] = `<${OMITTED_TAG_PREFIX}} ${a[k]} />`
-          }
-        }
-
-        // If this file had an older read receipt, mark its memory as stale so the LLM knows line numbers shifted
-        if (mem) {
-          mem.mtimeMs = -1; // Forces fresh outline extraction if ever read again
-        }
-
-        const next = JSON.stringify(a);
-        total -= raw.length - next.length;
-        tc.function.arguments = next;
+        const mem = tracker?.fileMemories.get(a.path);
+        if (!foldCallArgs(name, a, mem, results.get(tc.id))) continue;
+        tc.function.arguments = JSON.stringify(a);
         folded++;
       } catch { /* 参数不是合法 JSON：不动 */ }
     }
@@ -203,7 +219,7 @@ function foldToolOutputsPass(
     }
 
     // 3. `search_code` -> Keep compact file:line map, strip surrounding context lines
-    // 3. `search_code` -> Build folded hit map directly from structured SearchHitCollector
+    // Build folded hit map directly from structured SearchHitCollector
   if (meta?.name === "search_code" && meta.searchKey && m.content.length >= minLen) {
     const saved = tracker?.searchCollectors.get(meta.searchKey);
     if (saved) {
@@ -272,6 +288,8 @@ export function compactMessages(
 
   // Step 2: If still over budget, fold large write_file/edit_file arguments in older assistant messages
   if (total > budget) {
+    const tracker = getFoldTracker(ctx);
+    const results = toolResults(messages);
     const cut = messages.length - keepRecent * 2;
     for (let i = 2; i < cut && total > budget; i++) {
       const m = messages[i] as any;
@@ -280,11 +298,7 @@ export function compactMessages(
         if (raw.length < 2000) continue;
         try {
           const a = JSON.parse(raw);
-          for (const k of ["content", "old_text", "new_text"]) {
-            if (typeof a[k] === "string" && a[k].length > 500) {
-              a[k] = `[已折叠 ${a[k].length} 字符：已写入磁盘]`;
-            }
-          }
+          if (!foldCallArgs(tc.function.name, a, tracker.fileMemories.get(a.path), results.get(tc.id))) continue;
           const next = JSON.stringify(a);
           total -= raw.length - next.length;
           tc.function.arguments = next;

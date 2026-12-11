@@ -129,6 +129,8 @@ LLM 超时与"看起来卡死"：
   上下文总量变化。不显示在界面和终端，也不改动 messages / conversation.json。
 - 整理对话历史：较早的对话切成最多 `AGENT_SUMMARY_PARALLEL`（4）段并行摘要，每段 `AGENT_SUMMARY_MAX_TOKENS`（1200）封顶，
   可用 `AGENT_SUMMARY_MODEL` 指定更快的模型；并且每个回合结束后就在后台预先整理（`AGENT_BG_COMPACT=0` 关闭），下一回合开始时直接套用。
+  摘要后面还会附一份由代码统计的"改过的文件"清单（每个文件一行：编辑次数、增删行数、最近改动的行号、是否被撤销/删除；
+  最多 30 行、约 2k 字符，只在整理时生成，不进系统提示），防止模型摘要漏掉改过的文件；`AGENT_CHANGE_LEDGER=0` 关闭。
 - 少绕弯：提示词要求同一轮里并行发出互相独立的工具调用（含 update_plan/save_notes），单个文件一次写完（≤~300 行），
   简单任务不建计划；已读过的文件不重复读。
 - 历史里较早的 write_file/edit_file 大参数从预算的 25%（`AGENT_EARLY_FOLD_RATIO`）起就折叠——文件已在磁盘上，不必每步重发。
@@ -217,6 +219,9 @@ Cursor 后端（可选：AGENT_BACKEND=cursor）：
   Cursor Agent 默认加载项目里的规则与技能：AGENT_CURSOR_SETTINGS=project（默认）| user,project | all | none。
   **安全**：Cursor Agent 在本机直接改文件、执行命令。想隔离一层可设 AGENT_CURSOR_SANDBOX=1（启用 SDK 的沙箱选项）；要看 SDK 自己的 INFO 日志设 AGENT_CURSOR_SDK_LOGS=1。
 - 测试：npm run test:agent（假 SDK，不联网、不需要 key；同时跑 Web 界面服务的测试）。
+  耗时长的测试默认不跑（每个 15~30 秒：并发命令、限流重试、网页思考标签），需要时 `npm run test:slow`，
+  或单独跑一个：`node --import tsx --test test/parallel-commands.test.ts`；`npm run test:all` = 常规 + 耗时 + SDK。
+  新增的测试默认放进 test:agent，单个文件超过约 10 秒才放进 test:slow。
 
 桌面界面（Web 窗口，不用另外起服务）：
 - 运行：**默认就是桌面界面**——开发时 `npm run ui`（或 `npm run dev`），打包后直接双击/运行 mini-agent。程序在 127.0.0.1 的随机端口起一个本地服务，并用 Edge/Chrome 的 --app 模式打开独立窗口（没有 Chrome/Edge 时退回默认浏览器的普通标签页；AGENT_UI_BROWSER 可指定浏览器路径，--no-open 只打印地址，AGENT_UI_PORT 固定端口）。关闭窗口后约 3 秒程序自动退出（AGENT_UI_EXIT_GRACE_MS 可调；刷新页面会很快重连，不受影响；电脑睡眠唤醒也不会被当成关窗口）。

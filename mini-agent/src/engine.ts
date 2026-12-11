@@ -156,6 +156,8 @@ export type FixResult = {
   /** 由 run_command（脚本）产出或修改的文件：不在检查点里，/undo 还原不了，但值得告诉用户（如生成的 .pptx） */
   produced: string[];
   rolledBack: boolean;
+  /** 回滚时被还原的文件（rolledBack 为 false 时为空） */
+  revertedFiles?: string[];
   warnings: string[];
   /** Agent 最后一次的文字回答（问答类回合里，这就是给用户的答案） */
   answer: string;
@@ -203,7 +205,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
     } catch { /* 附加提示，失败就不提示 */ }
 
     const log = [...roundLogs, extra, warnings.length ? `[warnings]\n- ${warnings.join("\n- ")}` : ""].filter(Boolean).join("\n");
-    return { status, attempts, log, changedFiles: rolledBack ? [] : touched, produced, rolledBack, warnings, answer: lastAnswer || extra || "", workspace: ws, timing: stats().render(), elapsedMs: stats().total() };
+    return { status, attempts, log, changedFiles: rolledBack ? [] : touched, revertedFiles: rolledBack ? touched : [], produced, rolledBack, warnings, answer: lastAnswer || extra || "", workspace: ws, timing: stats().render(), elapsedMs: stats().total() };
   };
 
   try {

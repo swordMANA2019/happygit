@@ -14,8 +14,40 @@ export interface FileMemory {
   relPath: string;
   totalLines: number;
   mtimeMs: number; // Used to detect if the file changed on disk since last read
-  readRanges: LineRange[];
+  readRanges: LineRange[]; // Ranges the model has seen in the file's CURRENT content
   outline: Map<number, string>; // lineNum -> structural signature
+  /** 历史里这个文件更早的读取输出已过时（之后被 edit_file 改过，或在磁盘上变了）：行号和内容都可能对不上 */
+  stale: boolean;
+}
+
+/** 文本占几行："" 是 0 行，末尾的换行不单独算一行 */
+export const lineCount = (s: string): number => (s === "" ? 0 : s.split(/\r?\n/).length - (/\r?\n$/.test(s) ? 1 : 0));
+
+/*
+ * 写操作的"一行事实"：write_file / edit_file / delete_file 成功时工具结果的第一行。
+ * 折叠历史（context_manager）和变更清单（native/memory.ts）都要从工具结果里把它读回来，
+ * 所以生成和解析放在一起，改格式时两边一起改。
+ */
+export function editFact(relPath: string, startLine: number, oldLines: number, newLines: number, totalLines: number): string {
+  const delta = newLines - oldLines;
+  const where = newLines > 0 ? `新内容在 L${startLine}-L${startLine + newLines - 1}` : `删除位置 L${startLine}`;
+  return `已替换 ${relPath}：${oldLines} 行 → ${newLines} 行（${delta >= 0 ? "+" : ""}${delta}），${where}，文件共 ${totalLines} 行`;
+}
+/** 分组：1 路径、2 原行数、3 新行数、4 新内容区间、5 删除位置 */
+export const EDIT_FACT_RE = /已替换 (.+?)：(\d+) 行 → (\d+) 行（[+-]?\d+），(?:新内容在 (L\d+-L\d+)|删除位置 (L\d+))，文件共 \d+ 行/;
+export const writeFact = (relPath: string, totalLines: number) => `已写入 ${relPath}（共 ${totalLines} 行）`;
+/** 分组：1 路径、2 行数 */
+export const WRITE_FACT_RE = /已写入 (.+?)（共 (\d+) 行）/;
+export const deleteFact = (relPath: string) => `已删除 ${relPath}`;
+/** 分组：1 路径 */
+export const DELETE_FACT_RE = /已删除 (.+)/;
+
+/** 结构索引的简短文本（write_file 的结果、折叠后的 write_file 参数共用）；没有结构就是空串 */
+export function outlineHint(mem: FileMemory | undefined, max = 15): string {
+  if (!mem || mem.outline.size === 0) return "";
+  const entries = [...mem.outline.values()];
+  const more = entries.length > max ? `\n  …（共 ${entries.length} 项，已截断）` : "";
+  return `\n结构索引：\n${entries.slice(0, max).map((s) => `  ${s}`).join("\n")}${more}`;
 }
 
 export interface CallMeta {
@@ -443,6 +475,7 @@ export function recordFileRead(
       mtimeMs,
       readRanges: [],
       outline: new Map(),
+      stale: mem !== undefined, // 读过之后文件在磁盘上变了：更早的读取输出已过时
     };
     tracker.fileMemories.set(relPath, mem);
   }
@@ -451,24 +484,29 @@ export function recordFileRead(
   extractStructure(relPath, sliceLines, startLine, mem.outline);
 }
 
-/** Called by fs.ts -> writeFile / editFile to sync FileMemory immediately after disk writes */
+/**
+ * Called by fs.ts -> writeFile / editFile to sync FileMemory immediately after disk writes.
+ * seen 省略 = write_file：整份内容是模型自己写的，等于全文已读；
+ * 传入 = edit_file：模型只看到了编辑结果里展示的那几段，历史里更早的读取输出已过时。
+ */
 export function recordFileWrite(
   ctx: ToolCtx,
   relPath: string,
   mtimeMs: number,
-  fullContent: string
+  fullContent: string,
+  seen?: LineRange[]
 ): void {
   const lines = fullContent.split(/\r?\n/);
   const outline = new Map<number, string>();
   extractStructure(relPath, lines, 1, outline);
 
-  const tracker = getFoldTracker(ctx);
-  tracker.fileMemories.set(relPath, {
+  getFoldTracker(ctx).fileMemories.set(relPath, {
     relPath,
     totalLines: lines.length,
     mtimeMs,
-    readRanges: [[1, lines.length]],
+    readRanges: seen ? mergeRanges(seen) : [[1, lines.length]],
     outline,
+    stale: seen !== undefined,
   });
 }
 

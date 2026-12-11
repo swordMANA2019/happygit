@@ -5,7 +5,10 @@ import { resolvePath, isSensitivePath, isUnderAny, type ResolveResult } from "..
 import { classify, decide, type FileOp } from "../policy.js";
 import { autoAllowed } from "../ui/confirm.js";
 import type { ToolCtx } from "./context.js";
-import { OMITTED_TAG_PREFIX, recordFileRead, recordFileWrite, recordFileDelete} from "./util.js"
+import {
+  OMITTED_TAG_PREFIX, recordFileRead, recordFileWrite, recordFileDelete, getFoldTracker, lineCount, outlineHint, type LineRange,
+  editFact, writeFact, deleteFact,
+} from "./util.js"
 import { hasOutline, outlineOf } from "./outline.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -133,7 +136,30 @@ export async function writeFile(ctx: ToolCtx, p: unknown, content: string): Prom
   if (st) recordFileWrite(ctx, String(p), st.mtimeMs, content);
 
   console.error(`[audit] WRITE ${r.abs}`);
-  return `已写入 ${String(p)}（${content.length} 字符）`;
+  const total = content.split(/\r?\n/).length;
+  const outline = total >= 30 ? outlineHint(getFoldTracker(ctx).fileMemories.get(String(p))) : "";
+  return `${writeFact(String(p), total)}${outline}`;
+}
+
+/** 编辑结果里新内容前后各带几行上下文 */
+const EDIT_CONTEXT = 3;
+/** 新内容不超过这么多行就整段展示；更长的只展示头尾（各 EDIT_CONTEXT 行） */
+const EDIT_SHOW_MAX = 12;
+
+/** edit_file 结果里的代码片段（行号格式与 read_file 相同），以及模型因此"看过"的行区间 */
+function editSnippet(lines: string[], start: number, newLines: number): { snippet: string; seen: LineRange[] } {
+  const end = start + Math.max(newLines, 1) - 1;          // 纯删除：以删除位置那一行为中心
+  const from = Math.max(1, start - EDIT_CONTEXT);
+  const to = Math.min(lines.length, end + EDIT_CONTEXT);
+  const show = (a: number, b: number) => lines.slice(a - 1, b).map((l, i) => `${a + i}: ${l}`).join("\n");
+  if (newLines <= EDIT_SHOW_MAX) return { snippet: show(from, to), seen: [[from, to]] };
+
+  const headEnd = start + EDIT_CONTEXT - 1;
+  const tailStart = end - EDIT_CONTEXT + 1;
+  return {
+    snippet: `${show(from, headEnd)}\n…（中间 ${tailStart - headEnd - 1} 行未展示，需要时 read_file L${headEnd + 1}-L${tailStart - 1}）\n${show(tailStart, to)}`,
+    seen: [[from, headEnd], [tailStart, to]],
+  };
 }
 
 export async function editFile(ctx: ToolCtx, p: unknown, oldText: string, newText: string): Promise<string> {
@@ -171,11 +197,16 @@ export async function editFile(ctx: ToolCtx, p: unknown, oldText: string, newTex
   await ctx.workspace.record(r.abs);
   await fs.writeFile(r.abs, next, "utf-8");
 
+  const lines = next.split(/\r?\n/);
+  const start = src.slice(0, src.indexOf(o)).split(/\r?\n/).length;
+  const newLines = lineCount(n);
+  const { snippet, seen } = editSnippet(lines, start, newLines);
+
   const st = await fs.stat(r.abs).catch(() => null);
-  if (st) recordFileWrite(ctx, String(p), st.mtimeMs, next);
+  if (st) recordFileWrite(ctx, String(p), st.mtimeMs, next, seen);
 
   console.error(`[audit] EDIT ${r.abs}`);
-  return `已替换 ${String(p)}`;
+  return `${editFact(String(p), start, lineCount(o), newLines, lines.length)}\n${snippet}`;
 }
 
 /** 删除一律需要确认；journal 里保留了原内容，所以可以 /undo */
@@ -196,7 +227,7 @@ export async function deleteFile(ctx: ToolCtx, p: unknown): Promise<string> {
   recordFileDelete(ctx, String(p));
   
   console.error(`[audit] DELETE ${r.abs}`);
-  return `已删除 ${String(p)}`;
+  return deleteFact(String(p));
 }
 
 /** symbols=true 时：最多读多少个文件、每个文件最大多大、符号概览总共最多多少字符（超出的文件只列名字） */

@@ -14,6 +14,7 @@ import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config/co
 import {
   type Msg, addNote, BackgroundCompactor, saveConversation, loadConversation, clearConversation,
 } from "./native/memory.js";
+import { revertedNote } from "./native/ledger.js";
 import { watchFold } from "./native/foldlog.js";
 import { buildDiffs, type FileDiff } from "./ui/diffview.js";
 import { JobManager } from "./tools/jobs.js";
@@ -233,7 +234,7 @@ export class Session {
 
       if (res.rolledBack) {
         // 文件已经回到修改前，但对话里还留着"我改了 X"：必须告诉模型，否则它会基于不存在的改动继续推理
-        addNote(this.messages, `上一个任务失败，我对文件的所有改动已被回滚，文件现在是修改之前的状态。`);
+        addNote(this.messages, revertedNote("上一个任务失败，我对文件的所有改动已被回滚", res.revertedFiles ?? []));
       } else if (res.status === "aborted" && res.changedFiles.length) {
         addNote(this.messages, `用户中断了上一个任务；已做的改动保留在磁盘上：${res.changedFiles.join(", ")}。`);
       }
@@ -253,7 +254,7 @@ export class Session {
     if (!this.lastWorkspace) return null;
     const files = await this.lastWorkspace.rollback();
     this.lastWorkspace = null;
-    if (files.length) addNote(this.messages, `用户执行了 /undo，以下文件已还原为改动前的内容：${files.join(", ")}。`);
+    if (files.length) addNote(this.messages, revertedNote("用户执行了 /undo", files));
     void saveConversation(this._cwd, this.messages, this.state);
     return files;
   }

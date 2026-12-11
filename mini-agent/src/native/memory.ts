@@ -3,8 +3,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { client } from "../llm.js";
 import {
-  CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, SUMMARY_MODEL, SUMMARY_PARALLEL, BG_COMPACT, extraBodyFor,
+  CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, SUMMARY_MODEL, SUMMARY_PARALLEL, BG_COMPACT, CHANGE_LEDGER, extraBodyFor,
 } from "../config/config.js";
+import { ledgerBlock } from "./ledger.js";
 import { truncateMiddle, withHeartbeat } from "../util.js";
 import type { TaskState } from "../taskstate.js";
 
@@ -113,7 +114,8 @@ const BG_SUMMARIZE_AT = 0.4;
 const CHUNK_TARGET = 15_000;
 const CHUNK_MAX = 30_000;
 
-type Plan = { cut: number; older: Msg[]; chunks: string[] };
+/** ledger：附在摘要后面的变更清单（见 ledger.ts），和 chunks 一样在规划时就拍好快照 */
+type Plan = { cut: number; older: Msg[]; chunks: string[]; ledger: string };
 
 /**
  * 决定要不要压缩、压缩哪一段。切点总是落在某条 user 消息之前，所以 assistant.tool_calls 与 tool 回复不会被拆开。
@@ -132,7 +134,7 @@ function planCompaction(messages: Msg[], ratio: number): Plan | null {
   if (userIdx.length <= KEEP_USER_TURNS) return null;     // 只有一个超长回合：交给折叠处理
   const cut = userIdx[userIdx.length - KEEP_USER_TURNS];
   const older = messages.slice(1, cut);                   // 0 是 system
-  return { cut, older, chunks: splitTranscript(older) };
+  return { cut, older, chunks: splitTranscript(older), ledger: CHANGE_LEDGER ? ledgerBlock(older) : "" };
 }
 
 /** 把较早的消息按顺序切成 1~SUMMARY_PARALLEL 段（只在消息边界切），每段文本规模接近 CHUNK_TARGET */
@@ -183,7 +185,7 @@ function applySummary(messages: Msg[], plan: Plan, summary: string): boolean {
   for (let i = 0; i < plan.older.length; i++) if (messages[1 + i] !== plan.older[i]) return false;
   messages.splice(
     1, plan.cut - 1,
-    { role: "user", content: `[此前对话的摘要（较早的 ${plan.older.length} 条消息已压缩）]\n${summary}` },
+    { role: "user", content: `[此前对话的摘要（较早的 ${plan.older.length} 条消息已压缩）]\n${summary}${plan.ledger}` },
     { role: "assistant", content: "已了解此前的进展，我会基于这份摘要继续。" },
   );
   console.error(`[memory] 历史已压缩：${plan.older.length} 条消息 → 1 条摘要`);

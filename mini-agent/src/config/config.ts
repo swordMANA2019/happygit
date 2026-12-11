@@ -195,6 +195,8 @@ export const SUMMARY_MODEL = process.env.AGENT_SUMMARY_MODEL || "";
 export const SUMMARY_PARALLEL = Math.max(1, Number(process.env.AGENT_SUMMARY_PARALLEL ?? 4));
 /** 每回合结束后在后台预先整理历史（下一回合开始时不再等待）。AGENT_BG_COMPACT=0 关闭 */
 export const BG_COMPACT = process.env.AGENT_BG_COMPACT !== "0";
+/** 整理历史时，在摘要后附一份由代码统计的"改过的文件"清单（不靠模型总结，不进系统提示）。AGENT_CHANGE_LEDGER=0 关闭 */
+export const CHANGE_LEDGER = process.env.AGENT_CHANGE_LEDGER !== "0";
 
 /** 历史里较早的 write_file/edit_file 大参数从这个占比开始提前折叠（占 CONTEXT_CHAR_BUDGET 的比例）：文件已在磁盘上，没必要每步都重发 */
 export const EARLY_FOLD_RATIO = Number(process.env.AGENT_EARLY_FOLD_RATIO ?? 0.25);
