@@ -27,7 +27,7 @@
     "test:all": "npm run test:agent --silent && npm run test:slow --silent && npm run test:sdk --silent",
     "test:sdk": "npm test -w @mini-agent/ppt-sdk",
     "pretest:agent": "npm run build:web --silent",
-    "test:agent": "node --import tsx --test test/cursor-backend.test.ts test/web-server.test.ts test/diffview-summary.test.ts test/diffview-dom.test.ts test/skills.test.ts test/skills-prompt.test.ts test/search.test.ts test/search-output.test.ts test/foldlog.test.ts test/foldlog-e2e.test.ts test/edit-memory.test.ts test/ledger.test.ts test/workflow-approve.test.ts test/workflow-tools-node.test.ts test/workflow-summary.test.ts test/trace-emit.test.ts test/workflow-agent-node.test.ts test/workflow-stream-toolargs.test.ts test/workflow-trace-sequence.test.ts test/workflow-heartbeat.test.ts",
+    "test:agent": "node --import tsx --test test/cursor-backend.test.ts test/web-server.test.ts test/diffview-summary.test.ts test/diffview-dom.test.ts test/skills.test.ts test/skills-prompt.test.ts test/search.test.ts test/search-output.test.ts test/foldlog.test.ts test/foldlog-e2e.test.ts test/edit-memory.test.ts test/ledger.test.ts test/step-limit.test.ts test/workflow-approve.test.ts test/workflow-tools-node.test.ts test/workflow-summary.test.ts test/trace-emit.test.ts test/workflow-agent-node.test.ts test/workflow-stream-toolargs.test.ts test/workflow-trace-sequence.test.ts test/workflow-heartbeat.test.ts",
     "pretest:slow": "npm run build:web --silent",
     "test:slow": "node --import tsx --test test/parallel-commands.test.ts test/workflow-ratelimit.test.ts test/web-thought-label.test.ts"
   },

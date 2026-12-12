@@ -339,6 +339,7 @@ const preview = (s: string, n: number) => s.length > n ? s.slice(0, n) + " …" 
 export async function runAgent(userContent: string, context: string, opts: NativeOpts): Promise<AgentResult> {
   const mode: AgentMode = opts.mode ?? "agent";
   const maxSteps = opts.maxSteps ?? MAX_STEPS;
+  const stepsUsedUp = `${opts.stage ? `${opts.stage}：` : ""}已达到最大步数 ${maxSteps}`;
   const signal = opts.signal;
 
   // 会话历史由调用方（Session）持有并原地追加：同一个数组贯穿 ask / diag / fix 所有回合，
@@ -435,6 +436,10 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
         compactMessages(messages, ctx);
       }, !opts.sub);
       if (messages[0]?.role === "system") messages[0] = makeSys();
+      const lastStep = step === maxSteps && maxSteps > 1;
+      if (lastStep) {
+        messages.push({ role: "user", content: `[系统] 这是最后一步（共 ${maxSteps} 步）：不要再调用工具，根据已有结果按本轮要求的格式直接给出最终回答，没做完的部分如实说明。` });
+      }
       currentStepLabel = `步骤 ${step}`;
       const out = await callLLM(messages, ctx, opts.model, signal, !!opts.sub);
       if (!out.ok) return result(out.aborted ? "aborted" : "llm_error", out.error);
@@ -455,6 +460,7 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
           return result("done", "（模型无输出）");
         }
         const note = choice.finish_reason === "length" ? "\n\n⚠️ 输出因长度限制被截断。" : "";
+        if (lastStep) return result("max_steps", `${msg.content}${note}\n\n（${stepsUsedUp}，以上是步数用完时的总结）`);
         return result("done", msg.content + note);
       }
 
@@ -542,7 +548,7 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
       if (stuck) return result("stuck", "Agent 反复执行相同操作且没有进展，已强制终止。请换一种描述或拆分任务。");
     }
     step = maxSteps;
-    return result("max_steps", lastText ? `${lastText}\n\n（已达到最大步数 ${maxSteps}，任务可能未完成）` : `已达到最大步数 ${maxSteps}，任务未完成，请拆分后重试。`);
+    return result("max_steps", lastText ? `${lastText}\n\n（${stepsUsedUp}，任务可能未完成）` : `${stepsUsedUp}，任务未完成，请拆分后重试。`);
   } catch (e: any) {
     // 最后的安全网：agent 内部的未预料异常也不能让调用方崩溃
     return result("llm_error", `Agent 内部错误：${e?.message ?? e}`);

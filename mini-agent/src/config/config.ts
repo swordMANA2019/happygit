@@ -2,6 +2,8 @@ import "dotenv/config";
 
 export const MODEL = process.env.AGENT_MODEL ?? "gpt-4o-mini";
 export const MAX_STEPS = Number(process.env.AGENT_MAX_STEPS ?? 40);
+/** 改完代码后"行为验证"那一轮最多几步（最后一步固定用来写报告） */
+export const VERIFY_STEPS = Math.max(2, Number(process.env.AGENT_VERIFY_STEPS ?? 15));
 
 /**
  * 后端：native = mini-agent 自己的 ReAct 循环 + OpenAI 兼容模型（默认）；

@@ -89,6 +89,8 @@ export type AgentOpts = {
   model: string;
   mode?: AgentMode;
   maxSteps?: number;
+  /** 这一轮属于哪个阶段（如"编码阶段""行为验证阶段"），步数用完时的提示里会写出来 */
+  stage?: string;
   signal?: AbortSignal;
   /** 会话历史（会被原地追加）。不传则新开一个会话；system 消息每回合都会按当前 mode 刷新 */
   messages?: Msg[];

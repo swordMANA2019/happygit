@@ -3,7 +3,7 @@ import path from "node:path";
 import { runAgentTask } from "./agent-engine.js";
 import { buildContext } from "./context.js";
 import crypto from "node:crypto";
-import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS } from "./config/config.js";
+import { MODEL, MAX_RETRIES, ERROR_DIGEST, VERIFY_TIMEOUT_MS, VERIFY_STEPS } from "./config/config.js";
 import type { ApproveFn } from "./tools/context.js";
 import { ensureManifest, type Manifest } from "./probe.js";
 import { runCritic, shouldSkipCritic } from "./critic.js";
@@ -49,9 +49,6 @@ export async function runVerify(root: string, cmd: string, signal?: AbortSignal)
   console.log(`${r.ok ? "✅ 验证通过" : r.kind === "code" ? "❌ 验证失败" : `⚠️  验证无法判定（${r.reason}）`}：${short}（用时 ${fmtSecs(Date.now() - t0)}）`);
   return { ok: r.ok, stdout: r.stdout, stderr: r.stderr, cmd, kind: r.kind, reason: r.reason, code: r.code };
 }
-
-/** 行为验证最多给模型几步：够写一个最小复现并跑完；复杂场景说明"未验证"比烧 15 步更有价值 */
-const VERIFY_TURN_STEPS = 8;
 
 /**
  * 行为验证的指令（原来 15 步的"黑盒自测"）。触发条件：改动不是低风险，而且还没有任何"行为性"证据
@@ -303,7 +300,7 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
 
       stats().enter("主循环");
       const r = await runAgentTask(prompt, ctx, {
-        root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo,
+        root, sessionId, model, mode: "agent", stage: "编码阶段", workspace: ws, signal, messages: convo,
         task, approve: opts.approve, approved, beforeWrite, state: opts.state,
         jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,
         extraRoots: opts.extraRoots, askExternal: opts.askExternal, deepThink: opts.deepThink,
@@ -423,9 +420,9 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
           return finish("selftested");
         }
         stats().enter("自测");
-        console.log(`\n🧪 ${passedCount > 0 ? "验证器只有静态检查" : "没有可用的自动验证器"}，进入行为验证（模型自己设计检查并真正运行，最多 ${VERIFY_TURN_STEPS} 步）…`);
+        console.log(`\n🧪 ${passedCount > 0 ? "验证器只有静态检查" : "没有可用的自动验证器"}，进入行为验证（模型自己设计检查并真正运行，最多 ${VERIFY_STEPS} 步）…`);
         const st = await runAgentTask(VERIFY_PROMPT, ctx, {
-          root, sessionId, model, mode: "agent", workspace: ws, signal, messages: convo, maxSteps: VERIFY_TURN_STEPS,
+          root, sessionId, model, mode: "agent", stage: "行为验证阶段", workspace: ws, signal, messages: convo, maxSteps: VERIFY_STEPS,
           task, approve: opts.approve, approved, state: opts.state,
           jobs: opts.jobs, mcp: opts.mcp, ppt: opts.ppt, usedSkills,
           extraRoots: opts.extraRoots, askExternal: opts.askExternal,
@@ -461,7 +458,10 @@ export async function runFixTask(task: string, rootDir: string, opts: FixOpts = 
           }
           break;
         }
-        warnings.push(`行为验证没有得出结论（${verdict === "SKIPPED" ? "模型选择跳过" : "没有给出 SELFTEST 结论行"}）${why ? `：${why}` : ""}${passedCount > 0 ? "；验证器只通过了静态检查，逻辑正确性未经验证" : ""}`);
+        const noVerdict = st.status === "max_steps"
+          ? `${VERIFY_STEPS} 步用完时检查还没做完，不代表改动有错；可设 AGENT_VERIFY_STEPS 调大`
+          : verdict === "SKIPPED" ? "模型选择跳过" : "没有给出 SELFTEST 结论行";
+        warnings.push(`行为验证没有得出结论（${noVerdict}）${why ? `：${why}` : ""}${passedCount > 0 ? "；验证器只通过了静态检查，逻辑正确性未经验证" : ""}`);
         return finish("unverified");
       }
 
