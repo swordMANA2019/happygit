@@ -201,7 +201,7 @@ export const BG_COMPACT = process.env.AGENT_BG_COMPACT !== "0";
 export const CHANGE_LEDGER = process.env.AGENT_CHANGE_LEDGER !== "0";
 
 /** 历史里较早的 write_file/edit_file 大参数从这个占比开始提前折叠（占 CONTEXT_CHAR_BUDGET 的比例）：文件已在磁盘上，没必要每步都重发 */
-export const EARLY_FOLD_RATIO = Number(process.env.AGENT_EARLY_FOLD_RATIO ?? 0.25);
+export const EARLY_FOLD_RATIO = Number(process.env.AGENT_EARLY_FOLD_RATIO ?? 0.4);
 /** 任务结束后总是打印耗时统计（默认只在总用时超过 20 秒时打印） */
 export const ALWAYS_STATS = process.env.AGENT_STATS === "1";
 /**

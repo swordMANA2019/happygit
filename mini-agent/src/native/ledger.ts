@@ -24,9 +24,12 @@ type Entry = { reverted?: boolean; written?: number; edits: number; added: numbe
 
 const textOf = (m: any): string => (typeof m.content === "string" ? m.content : "");
 
-/** 这段消息里每个文件的改动，一个文件一行；顺序 = 最后一次改动的先后 */
-function entriesOf(older: Msg[]): string[] {
-  const toolOf = new Map<string, string>();       // tool_call_id -> 工具名
+/**
+ * 这段消息里每个文件的改动，一个文件一行；顺序 = 最后一次改动的先后。
+ * `toolOf`（tool_call_id -> 工具名）可以由调用方预先算好传进来：memory.ts 的 planCompaction 已经遍历过一遍
+ * messages，没必要为了清单再扫一遍（消息多时这是 O(N) 的重复工作）。
+ */
+export function entriesOf(older: Msg[], toolOf: Map<string, string> = new Map()): string[] {
   const files = new Map<string, Entry>();
   /** 取出（或新建）文件的条目并挪到最后：Map 的插入顺序就是最后一次改动的先后 */
   const touch = (p: string, fresh = false): Entry => {
@@ -70,14 +73,15 @@ function entriesOf(older: Msg[]): string[] {
 /**
  * 附在摘要后面的清单（以换行开头）；这段对话没有改过文件、之前也没有清单时返回空串。
  * older 里若有上一次压缩留下的摘要，取它最后一份清单的条目放在前面。
+ * `toolOf` 见 entriesOf：调用方已经扫过一遍 messages 时传进来，省掉一次全量遍历。
  */
-export function ledgerBlock(older: Msg[]): string {
+export function ledgerBlock(older: Msg[], toolOf?: Map<string, string>): string {
   const previous = older.flatMap((m: any) => {
     const t = m.role === "user" ? textOf(m) : "";
     const at = t.startsWith("[此前对话的摘要") ? t.lastIndexOf(LEDGER_HEADER) : -1;
     return at < 0 ? [] : t.slice(at + LEDGER_HEADER.length).split("\n").filter((l) => l.startsWith("- "));
   });
-  const all = [...previous, ...entriesOf(older)];
+  const all = [...previous, ...entriesOf(older, toolOf)];
   if (!all.length) return "";
   const dropped = all.length - MAX_ENTRIES;
   const kept = dropped > 0 ? [`（更早的 ${dropped} 条已省略）`, ...all.slice(dropped)] : all;

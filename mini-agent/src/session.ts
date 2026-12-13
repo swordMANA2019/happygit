@@ -141,14 +141,19 @@ export class Session {
     this.controller = c;
     try {
       // 每个回合开始前：套用后台已做好的历史摘要（没好就等；历史仍然太长则现场压缩）
-      if (this.backend === "native") await watchFold(this.messages, "回合开始", () => this.compactor.settle(this.messages, this.model, c.signal));
+      if (this.backend === "native") {
+        await watchFold(this.messages, "回合开始",
+          () => this.compactor.settle(this.messages, this.model, c.signal));
+      }
       return await fn(c.signal);
     } finally {
       this.controller = null;
-      // Cursor 后端的对话由 Cursor 保存，mini-agent 的 messages 是空的：不能落盘，否则会覆盖原生后端留下的可恢复对话
-      if (this.backend === "native") void saveConversation(this._cwd, this.messages, this.state);   // 落盘，下次启动可 /resume
-      // 用户读结果/打字的空档里，后台把较早的历史摘要好（不阻塞、下一回合直接用）
-      if (this.backend === "native") this.compactor.schedule(this.messages, this.model);
+      if (this.backend === "native") {
+        // Cursor 后端的对话由 Cursor 保存，mini-agent 的 messages 是空的：不能落盘，否则会覆盖原生后端留下的可恢复对话
+        void saveConversation(this._cwd, this.messages, this.state);   // 落盘，下次启动可 /resume
+        // 用户读结果/打字的空档里，后台把较早的历史摘要好（不阻塞、下一回合直接用）
+        this.compactor.schedule(this.messages, this.model);
+      }
     }
   }
 

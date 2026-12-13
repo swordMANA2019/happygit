@@ -117,24 +117,39 @@ const CHUNK_MAX = 30_000;
 /** ledger：附在摘要后面的变更清单（见 ledger.ts），和 chunks 一样在规划时就拍好快照 */
 type Plan = { cut: number; older: Msg[]; chunks: string[]; ledger: string };
 
+/** 系统注入的 user 消息（不是"用户真正说的话"）：超时/空回复提示、/undo 通知、上次的摘要、图片占位 */
+const isInjectedUser = (t: string) =>
+  t.startsWith("[系统") || t.startsWith("[此前对话的摘要") || t.startsWith("[较早的图片");
+
 /**
  * 决定要不要压缩、压缩哪一段。切点总是落在某条 user 消息之前，所以 assistant.tool_calls 与 tool 回复不会被拆开。
  * 同步完成（包括把消息渲染成文本）：之后即使 messages 被改动，已经取走的快照也不受影响。
+ *
+ * 只遍历 messages 一遍：总量、回合边界、tool_call_id→工具名 都在同一个循环里算出来。
+ * 以前是 conversationSize / isRealUser 各扫一遍，消息多时同一份文本被提取两次。
  */
 function planCompaction(messages: Msg[], ratio: number): Plan | null {
-  if (conversationSize(messages) <= CONTEXT_CHAR_BUDGET * ratio) return null;
-  // 只有"用户真正说的话"才是回合边界：系统注入的 user 消息（[系统…] 超时/空回复提示、[系统通知]、上次的摘要）不算，
-  // 否则一个回合会被它们切成几段，"保留最近 2 个回合原文"实际只保留了半个回合
-  const isRealUser = (m: Msg, i: number) => {
-    if (m.role !== "user" || i === 0) return false;
-    const t = textOfContent((m as any).content);
-    return !(t.startsWith("[系统") || t.startsWith("[此前对话的摘要") || t.startsWith("[较早的图片"));
-  };
-  const userIdx = messages.map((m, i) => (isRealUser(m, i) ? i : -1)).filter((i) => i > 0);
+  const budget = CONTEXT_CHAR_BUDGET * ratio;
+  let total = 0;
+  const userIdx: number[] = [];
+  const toolOf = new Map<string, string>();       // tool_call_id -> 工具名（ledger 用）
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i] as any;
+    total += sizeOf(m);
+    for (const tc of m.tool_calls ?? []) if (tc.id) toolOf.set(tc.id, tc.function?.name ?? "");
+    // 只有"用户真正说的话"才是回合边界：系统注入的 user 消息不算，
+    // 否则一个回合会被它们切成几段，"保留最近 2 个回合原文"实际只保留了半个回合
+    if (m.role === "user" && i > 0 && !isInjectedUser(textOfContent(m.content))) userIdx.push(i);
+  }
+  if (total <= budget) return null;
   if (userIdx.length <= KEEP_USER_TURNS) return null;     // 只有一个超长回合：交给折叠处理
   const cut = userIdx[userIdx.length - KEEP_USER_TURNS];
   const older = messages.slice(1, cut);                   // 0 是 system
-  return { cut, older, chunks: splitTranscript(older), ledger: CHANGE_LEDGER ? ledgerBlock(older) : "" };
+  return {
+    cut, older,
+    chunks: splitTranscript(older),
+    ledger: CHANGE_LEDGER ? ledgerBlock(older, toolOf) : "",
+  };
 }
 
 /** 把较早的消息按顺序切成 1~SUMMARY_PARALLEL 段（只在消息边界切），每段文本规模接近 CHUNK_TARGET */
@@ -215,10 +230,14 @@ export class BackgroundCompactor {
   /** 回合结束时调用：历史已经偏长就开始后台摘要（不阻塞、不打印） */
   schedule(messages: Msg[], model: string): void {
     if (!BG_COMPACT || this.job) return;
+    // 同步规划并建 job：schedule 返回时 this.job 一定已经就位，
+    // 所以之后任何一次 cancel() 都能看到它并 abort 掉，不存在"job 还没建好就被 cancel"的窗口期。
     const plan = planCompaction(messages, BG_SUMMARIZE_AT);
     if (!plan) return;
     const ac = new AbortController();
     const job = { plan, ac, done: false, promise: null as unknown as Promise<string | null> };
+    // 注意：这里只标记 done，不释放 this.job —— 结果要留给 settle 取用。
+    // 释放发生在 settle（取用后）、cancel（丢弃）、以及下一次 schedule 覆盖时。
     job.promise = summarize(plan, model, ac.signal).finally(() => { job.done = true; });
     this.job = job;
   }
@@ -226,17 +245,20 @@ export class BackgroundCompactor {
   /** 回合开始时调用：套用后台结果（还没好就等它）；没有后台结果、历史仍然太长时，退回阻塞式压缩 */
   async settle(messages: Msg[], model: string, signal?: AbortSignal): Promise<boolean> {
     const job = this.job;
-    let applied = false;
     if (job) {
-      if (signal?.aborted) return false;
+      if (signal?.aborted) return false;          // 用户中断：后台任务保留，下个回合再收
       if (!job.done) console.log(`\n🗜️  后台整理历史尚未完成，等待它结束…`);
       const aborted = new Promise<"abort">((r) => signal?.addEventListener("abort", () => r("abort"), { once: true }));
       const res = await withHeartbeat("整理对话历史", () => Promise.race([job.promise, aborted]), { quiet: job.done });
-      if (res === "abort") return false;        // 用户中断：后台任务保留，下个回合再收
-      this.job = null;
-      if (res) applied = applySummary(messages, job.plan, res);
+      if (res === "abort") return false;          // 用户中断：后台任务保留，下个回合再收
+      if (this.job === job) this.job = null;      // 取用后释放占位
+      // 后台结果已经套用：历史已经变短，没必要再跑一次 planCompaction + 可能的 LLM 请求
+      if (res && applySummary(messages, job.plan, res)) return true;
+      // 快照校验失败（期间对话被改过）：后台那轮白做了，落到下面走现场压缩。
+      // 但历史若已不超预算，就没必要再跑一次 planCompaction + 可能的 LLM 请求。
+      if (conversationSize(messages) <= CONTEXT_CHAR_BUDGET * SUMMARIZE_AT) return false;
     }
-    return (await compactConversation(messages, model, signal)) || applied;
+    return compactConversation(messages, model, signal);
   }
 
   /** 对话被整体替换/清空时丢弃后台结果 */

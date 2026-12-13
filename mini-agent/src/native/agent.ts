@@ -14,6 +14,7 @@ import {
   MAX_STEPS, TOOL_OUTPUT_CAP, LLM_MAX_RETRIES, LLM_TIMEOUT_MS, CONTEXT_CHAR_BUDGET,
   LLM_FIRST_TOKEN_MS, LLM_IDLE_MS, LLM_TOTAL_MS, LLM_STREAM, HEARTBEAT_MS, THINK_MAX_CHARS, extraBodyFor, autoThinkingOff, disableAutoThinking, EARLY_FOLD_RATIO,
 } from "../config/config.js";
+import {AGENT_FOLD_CLOSED} from "../config/env.js"
 import { stats } from "../stats.js";
 import { classifyLlmError } from "../errors.js";
 import { sleep, truncateMiddle, fmtSecs, withHeartbeat, msgSize} from "../util.js";
@@ -429,8 +430,10 @@ export async function runAgent(userContent: string, context: string, opts: Nativ
       if (signal?.aborted) return result("aborted", lastText || "已中断");
 
       await watchFold(messages, `步骤 ${step}`, () => {
-        const total = messages.reduce((s, m) => s + msgSize(m), 0);
-        if (total < CONTEXT_CHAR_BUDGET * 2) return 0;
+        if (AGENT_FOLD_CLOSED) {
+          const total = messages.reduce((s, m) => s + msgSize(m), 0);
+          if (total < CONTEXT_CHAR_BUDGET * 2) return 0;
+        }
         foldOldWrites(messages, ctx);
         foldOldToolOutputs(messages, ctx);
         compactMessages(messages, ctx);
