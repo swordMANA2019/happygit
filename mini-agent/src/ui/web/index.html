@@ -40,6 +40,8 @@
     <button id="theme" type="button" class="theme-btn" title="切换主题" aria-label="切换主题">🌙</button>
   </div>
 
+  <div id="keyAuditBar" class="key-audit" hidden></div>
+
   <main id="log" aria-live="polite"></main>
 
   <footer>
@@ -59,6 +61,20 @@
     </div>
   </footer>
 </section>
+</div>
+<div id="setup" class="setup" hidden>
+  <div class="setup-card">
+    <div class="setup-head">
+      <h2>配置模型 API Key</h2>
+      <p>首次使用：每个厂商只需填一次 API Key，该厂商下所有模型共用。保存前会用该厂商的模型真实校验（401/403 = key 无效）；校验未通过可修改后重试，或勾选下方强制保存。不想用的厂商留空。</p>
+    </div>
+    <div id="setupList" class="setup-list"></div>
+    <div id="setupMsg" class="setup-msg" hidden></div>
+    <div class="setup-foot">
+      <label class="setup-force"><input id="setupForce" type="checkbox"> 仍然保存（未通过校验）</label>
+      <button id="setupSave" type="button" class="primary">校验并保存</button>
+    </div>
+  </div>
 </div>
 <script src="/app.js"></script>
 </body>

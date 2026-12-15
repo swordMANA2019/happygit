@@ -1,6 +1,17 @@
 import "dotenv/config";
+import { configuredModelNamesWithKey, ensureInitConfig, loadInitConfig, watchInitConfig } from "./init.js";
 
-export const MODEL = process.env.AGENT_MODEL ?? "gpt-4o-mini";
+// 首次启动生成 init.json，并加载到内存；之后监听文件变更自动重载。
+// 必须在 MODEL 等常量求值之前完成，否则这些常量会读到空配置。
+ensureInitConfig();
+loadInitConfig();
+watchInitConfig();
+
+/**
+ * 初始模型：取 init.json 里第一个已填 API Key 的模型（首次启动必须填 key，所以一定有）。
+ * 注意：这是"新建会话时的初始模型"，运行中可用 /model 切换。
+ */
+export const MODEL = configuredModelNamesWithKey()[0] ?? "";
 export const MAX_STEPS = Number(process.env.AGENT_MAX_STEPS ?? 40);
 /** 改完代码后"行为验证"那一轮最多几步（最后一步固定用来写报告） */
 export const VERIFY_STEPS = Math.max(2, Number(process.env.AGENT_VERIFY_STEPS ?? 15));
@@ -14,7 +25,7 @@ export const VERIFY_STEPS = Math.max(2, Number(process.env.AGENT_VERIFY_STEPS ??
 export const BACKEND: "native" | "cursor" = (process.env.AGENT_BACKEND ?? "native").trim().toLowerCase() === "cursor" ? "cursor" : "native";
 /** "Composer 2.5" → "composer-2.5"：模型 ID 是小写连字符形式 */
 export const normalizeCursorModel = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, "-");
-export const CURSOR_MODEL = normalizeCursorModel(process.env.AGENT_CURSOR_MODEL ?? process.env.AGENT_MODEL ?? "composer-2.5");
+export const CURSOR_MODEL = normalizeCursorModel(process.env.AGENT_CURSOR_MODEL ?? "composer-2.5");
 /** 新建 Session 时的初始模型（随后端而定；运行中用 /model 修改） */
 export const INITIAL_MODEL = BACKEND === "cursor" ? CURSOR_MODEL : MODEL;
 
@@ -22,10 +33,9 @@ export const INITIAL_MODEL = BACKEND === "cursor" ? CURSOR_MODEL : MODEL;
  * 每个对话自己选模型，而模型属于哪个后端是固定的：glm-4-flash 这类走 OpenAI 兼容接口（native），
  * composer-2.5 这类走 Cursor Agent（cursor）。所以"选模型"同时决定了这个对话用哪个后端。
  *
- * 可选模型 = 环境里配置过的所有模型（能不能连上，等用到时再报错）：
- *   AGENT_MODEL          → native
- *   AGENT_CURSOR_MODEL   → cursor
- *   AGENT_MODELS         → 逗号分隔的更多模型；写 cursor:xxx / native:xxx 指定后端，不写就跟默认后端 AGENT_BACKEND
+ * 可选模型 = init.json 里配置的所有模型 + cursor 后端模型（能不能连上，等用到时再报错）：
+ *   init.json models[].name → native（baseURL/apiKey 挂在厂商级，模型级可选覆盖）
+ *   AGENT_CURSOR_MODEL     → cursor
  *   启动时的默认模型（INITIAL_MODEL）总是在列
  */
 export type Backend = "native" | "cursor";
@@ -41,12 +51,9 @@ export function modelCatalog(env: NodeJS.ProcessEnv = process.env): ModelOption[
     if (!out.some((x) => x.id === o.id && x.backend === o.backend)) out.push(o);
   };
   add(INITIAL_MODEL, BACKEND);
-  add(env.AGENT_MODEL, "native");
+  // init.json 里已填 API Key 的模型（native 后端）——前端只显示已配置的模型
+  for (const name of configuredModelNamesWithKey(env)) add(name, "native");
   add(env.AGENT_CURSOR_MODEL, "cursor");
-  for (const raw of (env.AGENT_MODELS ?? "").split(/[,;\n]/)) {
-    const m = /^\s*(cursor|native)\s*:\s*(.+)$/i.exec(raw);
-    if (m) add(m[2], m[1].toLowerCase() as Backend); else add(raw, BACKEND);
-  }
   return out;
 }
 
@@ -55,6 +62,11 @@ export function resolveModel(input: string, current: Backend, env: NodeJS.Proces
   const m = /^\s*(cursor|native)\s*:\s*(.+)$/i.exec(input);
   if (m) { const backend = m[1].toLowerCase() as Backend; return { id: modelId(m[2], backend), backend }; }
   const text = input.trim();
+  if (!text) {
+    // 空模型名（未配置任何 key 时 MODEL/INITIAL_MODEL 为空串）：不给它造一个空 id 的选项，回退目录首项
+    const cat = modelCatalog(env).filter((o) => o.id);
+    return cat[0] ?? { id: "", backend: current };
+  }
   const hits = modelCatalog(env).filter((o) => o.id === text || o.id === normalizeCursorModel(text));
   return hits.find((o) => o.backend === current) ?? hits[0] ?? { id: modelId(text, current), backend: current };
 }

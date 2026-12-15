@@ -1,8 +1,9 @@
 import { ChatOpenAI } from "@langchain/openai";
+import { configuredModelNamesWithKey, findModel } from "../config/init.js";
 
 export const MAX_STEPS = Number(process.env.AGENT_MAX_STEPS ?? 30);
 
-export const BIG_MODEL = process.env.AGENT_MODEL ?? "qwen3.7-plus";
+export const BIG_MODEL = configuredModelNamesWithKey()[0] ?? "";
 export const SMALL_MODEL = process.env.AGENT_SUMMARY_MODEL ?? "auto";
 
 /** token 治理阈值：超过则触发摘要，摘要后仍超限则裁剪 */
@@ -31,10 +32,11 @@ export const SUMMARY_PARALLEL = Number(process.env.AGENT_SUMMARY_PARALLEL ?? 3);
 /** 累积摘要自身的长度上限（字符）：超过则对摘要再做一次压缩，避免它无限增长 */
 export const SUMMARY_MAX_CHARS = Number(process.env.AGENT_SUMMARY_MAX_CHARS ?? 8000);
 
+const bigCfg = findModel(BIG_MODEL);
 export const model = new ChatOpenAI({ model: BIG_MODEL, temperature: 0 ,
-  apiKey: process.env.OPENAI_API_KEY,
+  apiKey: bigCfg?.apiKey ?? process.env.OPENAI_API_KEY,
   configuration: {
-    baseURL: process.env.OPENAI_BASE_URL // 如果使用的是官方 OpenAI，baseURL 可以不传，SDK 有默认值
+    baseURL: bigCfg?.baseURL ?? process.env.OPENAI_BASE_URL // 如果使用的是官方 OpenAI，baseURL 可以不传，SDK 有默认值
   },
   // SDK 层只留 1 次兜底（处理网络闪断），限流重试交给 withRateLimitRetry。
   // 两层都设大数会相乘放大：4 × 9 = 36 次请求，最坏情况要等十几分钟才失败。
@@ -42,10 +44,11 @@ export const model = new ChatOpenAI({ model: BIG_MODEL, temperature: 0 ,
   timeout: 60000,
   streaming: true,          // 需要流式输出
 });
+const summaryCfg = findModel(SMALL_MODEL);
 export const summaryModel = new ChatOpenAI({ model: SMALL_MODEL, temperature: 0,
-  apiKey: process.env.OPENAI_API_KEY,
+  apiKey: summaryCfg?.apiKey ?? process.env.OPENAI_API_KEY,
   configuration: {
-    baseURL: process.env.OPENAI_BASE_URL // 如果使用的是官方 OpenAI，baseURL 可以不传，SDK 有默认值
+    baseURL: summaryCfg?.baseURL ?? process.env.OPENAI_BASE_URL // 如果使用的是官方 OpenAI，baseURL 可以不传，SDK 有默认值
   },
   maxRetries: 1,          // 同上：限流重试由 withRateLimitRetry 负责
   timeout: 60000,

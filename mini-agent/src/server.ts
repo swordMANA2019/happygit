@@ -5,6 +5,9 @@ import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AddressInfo } from "node:net";
 import { INITIAL_MODEL, BACKEND, modelCatalog, resolveModel, type ModelOption } from "./config/config.js";
+import { setupCatalog, needsSetup, validateVendorKey, auditConfiguredKeys } from "./config/setup.js";
+import { onInitReload, saveApiKey, saveVendorApiKey } from "./config/init.js";
+import type { Vendor } from "./config/model-catalog.js";
 import { uiContext, type TraceEvent } from "./trace.js";
 import { openServerLog } from "./ui/server-log.js";
 import { PptWatcher, formatWatchEvent } from "@mini-agent/ppt-sdk";
@@ -55,7 +58,7 @@ export type UiEvent =
   | { t: "state"; chat?: string; state: UiState }
   | { t: "diff"; chat?: string; id: string; title: string; files: number; summary?: DiffSummaryRow[] }
   | { t: "diffsummary"; chat?: string; files: DiffSummaryRow[] }
-  | { t: "chats"; chats: ChatInfo[]; repos: string[]; models: ModelOption[] }
+  | { t: "chats"; chats: ChatInfo[]; repos: string[]; models: ModelOption[]; needsSetup?: boolean; keyAudit?: Array<{ vendor: string; ok: boolean; error?: string }> | null }
   | { t: "removed"; chat: string }
   | { t: "bye" };
 
@@ -182,20 +185,43 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
     model: c.ses.model, backend: c.ses.backend, busy: c.running, turns: c.ses.turns,
   });
   const modelChoices = (): ModelOption[] => {
-    const catalog = modelCatalog();
+    const catalog = modelCatalog().filter((m) => m.id && m.id.trim()); // 空模型名不入列（未配置任何 key 时 INITIAL_MODEL 为空串）
     const seen = new Set(catalog.map((m) => `${m.backend}:${m.id}`));
     for (const c of chats) {
       const key = `${c.ses.backend}:${c.ses.model}`;
-      if (!seen.has(key)) { catalog.push({ id: c.ses.model, backend: c.ses.backend }); seen.add(key); }
+      if (c.ses.model && !seen.has(key)) { catalog.push({ id: c.ses.model, backend: c.ses.backend }); seen.add(key); }
     }
     return catalog;
   };
   const serverLog = openServerLog(dataDir);
+  // key 审计结果（null=审计还没完成；数组=每个已配置厂商的校验结果）。挂在 chats 事件上推给前端。
+  let keyAudit: Array<{ vendor: string; ok: boolean; error?: string }> | null = null;
   const chatsEvent = (): UiEvent => {
     for (const c of chats) noteRepo(c.ses.cwd);       // /cd 之后目录变了：新目录也记进仓库列表
-    return { t: "chats", chats: chats.map(chatInfo), repos: [...repos], models: modelChoices() };
+    return { t: "chats", chats: chats.map(chatInfo), repos: [...repos], models: modelChoices(), needsSetup: needsSetup(), keyAudit };
   };
   const emitChats = () => broadcast(chatsEvent());
+
+  // 启动后台审计已配置的 key：有错误 key 时界面持久提醒（不阻塞启动，完成后补发一次 chats）
+  void auditConfiguredKeys().then((r) => {
+    keyAudit = r;
+    if (r.some((x) => !x.ok)) emitChats(); // 有坏 key 才补推（全部正常无需打扰）
+  });
+
+  // init.json 热重载 → 推送新的模型列表；解析失败时在界面上报错（否则用户改坏了配置却毫无反应）
+  onInitReload((err) => {
+    if (err) { broadcast({ t: "out", chat: chats[0]?.id ?? "", stream: "notice", text: `[config] ${err}\n` }); return; }
+    // 配置变了重新审计（key 可能被用户改好/改坏）
+    keyAudit = null;
+    void auditConfiguredKeys().then((r) => {
+      keyAudit = r;
+      emitChats();
+      const bad = r.filter((x) => !x.ok);
+      for (const c of chats) emitChat(c, { t: "out", stream: "notice", text: bad.length
+        ? `[config] init.json 已更新。⚠ 有 ${bad.length} 个厂商的 key 校验失败：${bad.map((x) => `${x.vendor}（${x.error}）`).join("；")}\n`
+        : "[config] init.json 已更新，模型列表已刷新。\n" });
+    });
+  });
 
   /* ---- 输出归属：console.* 属于"调用它时所在的对话"（AsyncLocalStorage 跨 await 保持） ---- */
   const owner = new AsyncLocalStorage<Chat>();
@@ -469,7 +495,40 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
       }
       if (url.pathname === "/api/chats" && req.method === "GET") {
         const ev = chatsEvent() as Extract<UiEvent, { t: "chats" }>;
-        json(res, 200, { chats: ev.chats, repos: ev.repos, models: ev.models });
+        json(res, 200, { chats: ev.chats, repos: ev.repos, models: ev.models, needsSetup: ev.needsSetup, keyAudit: ev.keyAudit });
+        return;
+      }
+      if (url.pathname === "/api/setup" && req.method === "GET") {
+        json(res, 200, { catalog: setupCatalog(), needsSetup: needsSetup() });
+        return;
+      }
+      if (url.pathname === "/api/setup/validate" && isPost) {
+        const body = await readJson(req);
+        const vendor = String(body.vendor ?? "");
+        const key = String(body.key ?? "");
+        const v = setupCatalog().find((x) => x.vendor === vendor);
+        if (!v) { json(res, 400, { error: `未知厂商：${vendor}` }); return; }
+        const err = await validateVendorKey(v as Vendor, key, process.env);
+        json(res, 200, { ok: !err, error: err ?? null });
+        return;
+      }
+      if (url.pathname === "/api/setup" && isPost) {
+        const body = await readJson(req);
+        const vendorKeys = body.vendorKeys;
+        const keys = body.keys;
+        let saved = 0;
+        if (vendorKeys && typeof vendorKeys === "object" && !Array.isArray(vendorKeys)) {
+          for (const [vendor, key] of Object.entries(vendorKeys)) {
+            if (typeof key === "string" && key.trim()) { saveVendorApiKey(vendor, key); saved++; }
+          }
+        }
+        if (keys && typeof keys === "object" && !Array.isArray(keys)) {
+          for (const [name, key] of Object.entries(keys)) {
+            if (typeof key === "string" && key.trim()) { saveApiKey(name, key); saved++; }
+          }
+        }
+        emitChats();
+        json(res, 200, { ok: true, saved });
         return;
       }
 

@@ -55,8 +55,10 @@ export function findAppBrowser(): string | null {
 }
 
 /**
- * 独立 profile 目录：避免被用户已运行的 Chrome 接管成普通标签页。
- * AGENT_UI_PROFILE 可覆盖默认位置。
+ * Chromium --app 用的独立 profile 目录：避免被用户已运行的 Chrome 接管成普通标签页。
+ * 默认按实例隔离（mini-agent-ui/inst-<pid>）：多个 mini-agent 窗口互不隶属、可同时存活
+ * （共享 profile 时第二个实例会被第一个的 Chromium 接管，第一个关窗第二个也跟着死）。
+ * AGENT_UI_PROFILE 可强制指定固定目录（此时多实例共享，行为同旧版）。
  */
 export function appProfileDir(): string {
   const forced = process.env.AGENT_UI_PROFILE;
@@ -66,9 +68,28 @@ export function appProfileDir(): string {
     : process.platform === "darwin"
       ? path.join(os.homedir(), "Library", "Application Support")
       : (process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share"));
-  const dir = path.join(base, "mini-agent-ui");
+  const root = path.join(base, "mini-agent-ui");
+  fs.mkdirSync(root, { recursive: true });
+  cleanupStaleProfiles(root);
+  const dir = path.join(root, `inst-${process.pid}`);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/** 清理不属于任何存活进程的实例 profile 目录（best-effort，失败不影响启动） */
+function cleanupStaleProfiles(root: string): void {
+  let names: string[] = [];
+  try { names = fs.readdirSync(root); } catch { return; }
+  for (const name of names) {
+    const m = /^inst-(\d+)$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === process.pid) continue;
+    let alive = true;
+    try { process.kill(pid, 0); } catch (e: any) { alive = e?.code === "EPERM"; }  // ESRCH=进程不存在；EPERM=存在但无权限（算存活）
+    if (alive) continue;
+    try { fs.rmSync(path.join(root, name), { recursive: true, force: true }); } catch { /* best-effort */ }
+  }
 }
 
 /**

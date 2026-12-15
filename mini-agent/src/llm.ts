@@ -1,13 +1,48 @@
 import OpenAI from "openai";
-import { LLM_TIMEOUT_MS } from "./config/config.js";
+import { LLM_TIMEOUT_MS, MODEL } from "./config/config.js";
+import { findModel } from "./config/init.js";
 import { PPT_TOOL_DEFS, PPT_READ_NAMES } from "@mini-agent/ppt-sdk";
 
-export const client = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-  baseURL: process.env.OPENAI_BASE_URL,
-  // SDK 默认 10 分钟：没显式传 timeout 的调用（如评审）会在网络异常时静默挂很久
-  timeout: LLM_TIMEOUT_MS,
-  maxRetries: 0, // 重试由 agent.ts 的 callLLM 统一控制（可感知 Retry-After、可中断、可日志）
+/**
+ * 按模型动态创建 OpenAI 客户端：每个模型可以有自己的 baseURL / apiKey（来自 init.json，
+ * apiKey 挂在厂商级、模型级可选覆盖），未配置时回退到环境变量 OPENAI_BASE_URL / OPENAI_API_KEY。
+ * 客户端按模型名缓存，避免每次调用都 new 一个。
+ */
+const clientCache = new Map<string, OpenAI>();
+
+export function clientFor(model: string): OpenAI {
+  const cached = clientCache.get(model);
+  if (cached) return cached;
+  const cfg = findModel(model);
+  const apiKey = cfg?.apiKey ?? process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      `模型「${model}」尚未配置 API Key。请运行交互式引导填写 key，` +
+      `或编辑 ~/.mini-agent/init.json，或设置环境变量 OPENAI_API_KEY。`
+    );
+  }
+  const client = new OpenAI({
+    apiKey,
+    baseURL: cfg?.baseURL ?? process.env.OPENAI_BASE_URL,
+    // SDK 默认 10 分钟：没显式传 timeout 的调用（如评审）会在网络异常时静默挂很久
+    timeout: LLM_TIMEOUT_MS,
+    maxRetries: 0, // 重试由 agent.ts 的 callLLM 统一控制（可感知 Retry-After、可中断、可日志）
+  });
+  clientCache.set(model, client);
+  return client;
+}
+
+/**
+ * 兼容旧引用：默认模型对应的客户端（无模型名时用）。
+ * 惰性求值：模块加载时不能构造 OpenAI 客户端——首次启动时 init.json 里还没有 key，
+ * 顶层 new OpenAI 会直接抛 "OPENAI_API_KEY ... is missing or empty"。
+ */
+export const client: OpenAI = new Proxy({} as OpenAI, {
+  get(_t, prop) {
+    const c = clientFor(MODEL);
+    const v = (c as any)[prop];
+    return typeof v === "function" ? v.bind(c) : v;
+  },
 });
 
 export type Tool = OpenAI.Chat.Completions.ChatCompletionTool;

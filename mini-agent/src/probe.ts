@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type OpenAI from "openai";
-import { client } from "./llm.js";
+import { clientFor } from "./llm.js";
 import { MODEL, MANIFEST_TTL_MS, extraBodyFor } from "./config/config.js";
 import { execCommand } from "./tools/shell.js";
 
@@ -90,7 +90,7 @@ async function buildRubric(root: string, lang: string, model: string): Promise<s
 文件树：
 ${tree}
 输出纯 JSON 数组：[{"text":"...","command":"..."}]，不要有其他文字。至少包含一条编译/类型检查、一条测试、一条产物存在性检查。`;
-    const resp = await client.chat.completions.create({
+    const resp = await clientFor(model).chat.completions.create({
       ...extraBodyFor(model), model, messages: [{ role: "user", content: prompt }], temperature: 0,
     } as any, { timeout: 30_000 }) as OpenAI.Chat.Completions.ChatCompletion;
     const arr = parseJsonArray(resp.choices[0].message.content ?? "[]");

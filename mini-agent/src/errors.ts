@@ -92,7 +92,7 @@ export function classifyLlmError(e: any): LlmErrorInfo {
 
   let hint = msg;
   if (status === 401 || status === 403) hint = `鉴权失败（${status}），请检查 OPENAI_API_KEY：${msg}`;
-  else if (status === 404) hint = `模型或接口不存在（404），请检查 AGENT_MODEL / OPENAI_BASE_URL：${msg}`;
+  else if (status === 404) hint = `模型或接口不存在（404），请检查模型名 / OPENAI_BASE_URL：${msg}`;
   else if (status === 429) hint = `请求被限流或额度用尽（429）：${msg}`;
 
   return { retryable, contextOverflow, retryAfterMs, message: hint };

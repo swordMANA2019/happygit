@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { client } from "../llm.js";
+import { clientFor } from "../llm.js";
 import {
   CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, SUMMARY_MODEL, SUMMARY_PARALLEL, BG_COMPACT, CHANGE_LEDGER, extraBodyFor,
 } from "../config/config.js";
@@ -170,7 +170,7 @@ function splitTranscript(older: Msg[]): string[] {
 
 async function summarizeChunk(text: string, idx: number, n: number, model: string, signal?: AbortSignal): Promise<string | null> {
   const part = n > 1 ? `\n\n（这是较早对话按时间顺序切成的第 ${idx + 1}/${n} 段，只总结这一段；其它段由别人处理。）` : "";
-  const resp = await client.chat.completions.create(
+  const resp = await clientFor(model).chat.completions.create(
     {
       ...extraBodyFor(model),            // 关键：和主循环一样关闭思考，否则推理模型会先"想"几十秒再写摘要
       model, temperature: 0, max_tokens: SUMMARY_MAX_TOKENS,   // 限制输出长度 = 限制耗时

@@ -486,6 +486,8 @@
   /* ---------- 对话列表 / 侧边栏 ---------- */
   function applyChats(ev) {
     infos = ev.chats; repos = ev.repos; models = ev.models;
+    if (ev.needsSetup) showSetup();
+    renderKeyAudit(ev.keyAudit);
     for (const i of infos) view(i.id).busy = i.busy;
     if (pendingSwitch && infoOf(pendingSwitch)) { const id = pendingSwitch; pendingSwitch = null; setActive(id); }
     else if (!active || !infoOf(active)) {
@@ -495,6 +497,26 @@
     removedCwd = null;
     renderSide();
     refreshChrome();
+  }
+  /** key 审计提醒条：有校验失败的厂商时在顶部持久显示（点击关闭本轮会话的提醒） */
+  let auditDismissed = false;
+  function renderKeyAudit(audit) {
+    const bar = document.getElementById("keyAuditBar");
+    if (!bar) return;
+    const bad = (audit ?? []).filter((x) => !x.ok);
+    if (!bad.length || auditDismissed) { bar.hidden = true; bar.innerHTML = ""; return; }
+    auditDismissed = false;
+    const names = bad.map((x) => x.vendor).join("、");
+    bar.innerHTML = "";
+    const icon = mk("span", "ka-icon", "⚠");
+    const text = mk("span", "ka-text");
+    text.append(`${names} 的 API Key 校验失败，调用该厂商的模型会报 401。`);
+    const detail = mk("span", "ka-detail", bad.map((x) => `${x.vendor}: ${x.error ?? "未知错误"}`).join("  "));
+    const close = mk("button", "ka-close", "×");
+    close.title = "不再提醒（修改 init.json 后会重新审计并再次提醒）";
+    close.addEventListener("click", () => { auditDismissed = true; bar.hidden = true; });
+    bar.append(icon, text, detail, close);
+    bar.hidden = false;
   }
   function applyRemoved(id) {
     removedCwd = infoOf(id)?.cwd ?? null;
@@ -1007,6 +1029,132 @@
     const v = activeView();
     if (v) v.stick = nearBottom();
   }, { passive: true });
+
+  /* ---------- 首次配置页：与 CLI 同一套流程 —— 填 key → 真实校验 → 失败可重输/强制保存 ---------- */
+  const setupEl = $("setup"), setupListEl = $("setupList");
+  let setupLoaded = false;
+  async function showSetup() {
+    if (setupLoaded) { setupEl.hidden = false; return; }
+    setupEl.hidden = false;
+    try {
+      const r = await fetch("/api/setup");
+      const data = await r.json().catch(() => ({}));
+      const catalog = data.catalog || [];
+      setupListEl.textContent = "";
+      for (const v of catalog) {
+        const sec = document.createElement("div");
+        sec.className = "setup-vendor";
+        sec.dataset.vendor = v.vendor;
+        const head = document.createElement("div");
+        head.className = "setup-vendor-head";
+        const mark = document.createElement("span");
+        mark.className = "setup-mark";
+        head.appendChild(mark);            // ✓ / ✗ / 校验中，与 CLI 菜单一致
+        const name = document.createElement("span");
+        name.className = "setup-vendor-name";
+        name.textContent = v.vendor;
+        head.appendChild(name);
+        const url = document.createElement("span");
+        url.className = "setup-vendor-url";
+        url.textContent = v.baseURL;
+        head.appendChild(url);
+        sec.appendChild(head);
+        if (v.authNote) {
+          const note = document.createElement("div");
+          note.className = "setup-vendor-note";
+          note.textContent = "⚠ " + v.authNote;
+          sec.appendChild(note);
+        }
+        const models = document.createElement("div");
+        models.className = "setup-vendor-models";
+        models.textContent = "模型：" + v.models.map((m) => m.name).join("、");
+        sec.appendChild(models);
+        const row = document.createElement("div");
+        row.className = "setup-model";
+        const input = document.createElement("input");
+        input.type = "password";
+        input.placeholder = "该厂商的 API Key（留空跳过）";
+        input.dataset.vendor = v.vendor;
+        input.autocomplete = "off";
+        // 输入变化后清除旧的 ✓/✗ 状态（key 已不是校验时的那个）
+        input.addEventListener("input", () => setMark(sec, ""));
+        row.appendChild(input);
+        sec.appendChild(row);
+        const errEl = document.createElement("div");
+        errEl.className = "setup-vendor-err";
+        errEl.hidden = true;
+        sec.appendChild(errEl);            // 校验失败的原因，逐厂商显示
+        setupListEl.appendChild(sec);
+      }
+      setupLoaded = true;
+    } catch {
+      setupListEl.textContent = "加载配置清单失败，请稍后重试。";
+    }
+  }
+  // 厂商标记：与 CLI 的 ✓ / ✗ / 校验中 对应
+  function setMark(sec, kind) {
+    const mark = sec.querySelector(".setup-mark");
+    const errEl = sec.querySelector(".setup-vendor-err");
+    mark.textContent = kind === "ok" ? "✓" : kind === "fail" ? "✗" : kind === "busy" ? "…" : "";
+    mark.className = "setup-mark" + (kind ? " setup-mark-" + kind : "");
+    if (kind === "fail") {
+      errEl.hidden = false;
+      errEl.textContent = sec.dataset.lastErr || "校验失败";
+    } else {
+      errEl.hidden = true;
+    }
+    sec.classList.toggle("setup-vendor-ok", kind === "ok");
+    sec.classList.toggle("setup-vendor-fail", kind === "fail");
+  }
+  function hideSetup() { setupEl.hidden = true; }
+  const setupMsgEl = $("setupMsg");
+  const forceChk = $("setupForce");
+  function setupMsg(text) { setupMsgEl.textContent = text; setupMsgEl.hidden = !text; }
+  $("setupSave").addEventListener("click", async () => {
+    const saveBtn = $("setupSave");
+    const vendorKeys = {};
+    for (const input of setupListEl.querySelectorAll("input[data-vendor]")) {
+      const v = input.value.trim();
+      if (v) vendorKeys[input.dataset.vendor] = v;
+    }
+    if (!Object.keys(vendorKeys).length) {
+      setupMsg("请至少填写一个厂商的 API Key 才能开始使用。");
+      return;
+    }
+    saveBtn.disabled = true;
+    try {
+      // 与 CLI 一致：保存前逐厂商真实校验（失败可改 key 重试，或勾选"仍然保存"强制保存）
+      let failed = 0;
+      for (const sec of setupListEl.querySelectorAll(".setup-vendor")) {
+        const vendor = sec.dataset.vendor;
+        const key = vendorKeys[vendor];
+        if (!key) { setMark(sec, ""); continue; }
+        setMark(sec, "busy");
+        try {
+          const r = await fetch("/api/setup/validate", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ vendor, key }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (d.ok) { setMark(sec, "ok"); sec.dataset.lastErr = ""; }
+          else { failed++; sec.dataset.lastErr = d.error || "校验失败"; setMark(sec, "fail"); }
+        } catch {
+          failed++; sec.dataset.lastErr = "无法连接校验接口"; setMark(sec, "fail");
+        }
+      }
+      if (failed && !forceChk.checked) {
+        setupMsg(`${failed} 个厂商的 key 校验未通过：修改后重试，或勾选"仍然保存（未通过校验）"。`);
+        return;
+      }
+      if (failed) setupMsg(`已按你的选择跳过校验（${failed} 个未通过）。`);
+      const r = await fetch("/api/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ vendorKeys }) });
+      if (!r.ok) { setupMsg("保存失败：" + ((await r.json().catch(() => ({}))).error || r.status)); return; }
+      hideSetup();
+      inputEl.focus();
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
 
   connect();
   autosize();

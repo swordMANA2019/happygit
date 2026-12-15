@@ -1,6 +1,6 @@
 import OpenAI from "openai";
 import {
-  client, toolsFor, buildSystemPrompt, READ_TOOL_NAMES, type AgentMode,
+  clientFor, toolsFor, buildSystemPrompt, READ_TOOL_NAMES, type AgentMode,
 } from "../llm.js";
 
 import { JobManager } from "../tools/jobs.js";
@@ -86,7 +86,7 @@ type Completion = OpenAI.Chat.Completions.ChatCompletion;
  */
 async function completeOnce(messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[], model: string, signal: AbortSignal | undefined, quiet: boolean, deep = false): Promise<Completion> {
   const resp = await withHeartbeat(`等待模型响应（${currentStepLabel}）`, () =>
-    client.chat.completions.create(
+    clientFor(model).chat.completions.create(
       { ...extraBodyFor(model, deep), model, messages, tools, tool_choice: "auto", temperature: 0 } as any,
       { signal, timeout: LLM_TIMEOUT_MS },
     ), { quiet }) as Completion;
@@ -149,7 +149,7 @@ async function completeStream(messages: Msg[], tools: OpenAI.Chat.Completions.Ch
   progress?.unref?.();
 
   try {
-    const stream = (await client.chat.completions.create(
+    const stream = (await clientFor(model).chat.completions.create(
       {
         ...extra, model, messages, tools, tool_choice: "auto", temperature: 0, stream: true,
         ...(streamUsageBroken ? {} : { stream_options: { include_usage: true } }),

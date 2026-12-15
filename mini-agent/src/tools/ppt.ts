@@ -2,7 +2,7 @@ import path from "node:path";
 import {
   callPptTool, pptAvailable as sdkPptAvailable, pptDetected, warmPptDetection, pptErrorText, PPT_TOOL_NAMES, type PptHost,
 } from "@mini-agent/ppt-sdk";
-import { client } from "../llm.js";
+import { clientFor } from "../llm.js";
 import { VISION_MODEL, PPT_ENABLED, ASSETS_DIRS, extraBodyFor } from "../config/config.js";
 import type { ToolCtx } from "./context.js";
 import { resolveForRead, isReadable } from "./fs.js";
@@ -52,7 +52,7 @@ export function pptHostFor(ctx: ToolCtx, opts: { attachImage?: boolean } = {}): 
     visionName: VISION_MODEL || undefined,
     vision: VISION_MODEL
       ? async ({ png, system, user, signal }) => {
-          const resp = await client.chat.completions.create({
+          const resp = await clientFor(VISION_MODEL).chat.completions.create({
             ...extraBodyFor(VISION_MODEL),
             model: VISION_MODEL,
             temperature: 0.2,

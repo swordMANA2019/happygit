@@ -4,6 +4,7 @@ import { defaultDataDir } from "./ui/icon.js";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { INITIAL_MODEL } from "./config/config.js";
+import { runCliSetup, needsSetup, auditConfiguredKeys } from "./config/setup.js";
 import { PptWatcher, formatWatchEvent } from "@mini-agent/ppt-sdk";
 import { pptBackupDir } from "./tools/ppt.js";
 import { Session, type Prompter } from "./session.js";
@@ -26,6 +27,28 @@ async function main() {
   }
 
   const interactive = Boolean(stdin.isTTY);
+
+  // 首次安装引导：交互模式下、且尚未配置任何 API Key 时，列出所有厂商模型让用户填 key
+  if (interactive && !argTask) {
+    const ok = await runCliSetup();
+    if (!ok) {
+      // 用户显式退出（未配置任何 key）
+      process.exit(0);
+    }
+  }
+
+  // 非交互模式（无 TTY 或单次调用）：没有引导入口，key 缺失时友好报错退出。
+  // 环境变量 OPENAI_API_KEY 在此仍作为兜底（自动化/CI 场景没有配置页可进）。
+  if (!interactive && needsSetup() && !process.env.OPENAI_API_KEY) {
+    console.error(
+      "\n[错误] 尚未配置任何 API Key。\n" +
+      "  本工具必须配置至少一个模型 API Key 才能使用。\n" +
+      "  请先运行交互式引导（在终端里直接运行 mini-agent，不带任务参数），\n" +
+      "  或编辑 ~/.mini-agent/init.json 填入 key，或设置环境变量 OPENAI_API_KEY。\n"
+    );
+    process.exit(1);
+  }
+
   const rl = interactive || !argTask ? readline.createInterface({ input: stdin, output: stdout }) : null;
 
   // 全程只有这一个 readline：REPL 输入与"是否应用变更？"确认都走它
@@ -54,6 +77,16 @@ async function main() {
   }
 
   printBanner(ses);
+
+  // 启动后审计 init.json 里已配置的 key：有校验失败的立即提醒（不阻塞，结果出来打印）
+  auditConfiguredKeys().then((rows) => {
+    const bad = rows.filter((r) => !r.ok);
+    if (bad.length) {
+      console.log("");
+      for (const b of bad) console.log(`[警告] 厂商「${b.vendor}」的 API Key 校验未通过：${b.error ?? "未知错误"}`);
+      console.log("请修改 init.json 里对应厂商的 apiKey，或运行 /setup 重新配置。\n\n你> ");
+    }
+  }).catch(() => { /* 审计失败（如完全断网）不打扰用户 */ });
 
   // Ctrl+C：任务运行中 → 只中断任务；空闲时 → 退出
   rl!.on("SIGINT", () => {
