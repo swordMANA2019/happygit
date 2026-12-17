@@ -52,6 +52,8 @@ export type VendorConfig = {
 export type InitConfig = {
   /** 按厂商分组的模型配置 */
   vendors?: VendorConfig[];
+  /** 摘要/记忆整理用的模型名（可选）：优先级高于 AGENT_SUMMARY_MODEL，两者都缺省时用会话模型 */
+  summary_model?: string;
 };
 
 /** init.json 的默认模板：按厂商分组，列出内置目录里所有模型，key 留空待用户填 */
@@ -166,6 +168,9 @@ function normalize(v: unknown): InitConfig {
 
   const out: InitConfig = {};
   if (vendors.length) out.vendors = vendors;
+  // 顶层可选字段：summary_model（非字符串/空串丢弃，避免残留垃圾被写回磁盘）
+  const summaryModel = typeof o.summary_model === "string" ? o.summary_model.trim() : "";
+  if (summaryModel) out.summary_model = summaryModel;
   return out;
 }
 
@@ -264,7 +269,12 @@ export function watchInitConfig(env: NodeJS.ProcessEnv = process.env): () => voi
     });
     // 不阻塞进程退出：CLI REPL 退出后事件循环应能自然排空（否则 /exit 后进程挂住不退）
     watcher.unref();
-    return () => { if (timer) clearTimeout(timer); watcher.close(); };
+    // 兜底：Bun 的 fs.watch 在文件被"原子替换"（写临时文件 + rename，编辑器保存的常见方式）后
+    // 对后续写入不再报事件（监听挂在旧 inode 上）。低频轮询补上：mtime 判重已在 reload 内，
+    // 未变化时零成本（不重读、不打日志、不触发重新审计）。
+    const poll = setInterval(reload, 3000);
+    poll.unref?.();
+    return () => { if (timer) clearTimeout(timer); watcher.close(); clearInterval(poll); };
   } catch {
     // 文件不存在或平台不支持 fs.watch：退化为轮询
     const interval = setInterval(reload, 2000);

@@ -17,7 +17,7 @@ import { handle, runBuiltin, printBanner, type CommandEnv } from "./commands.js"
 import { renderHtml, summaryRows, type DiffSummaryRow } from "./ui/diffview.js";
 import { captureConsole } from "./ui/capture.js";
 import { openAppWindow } from "./ui/launch.js";
-import { findCustomIcon, defaultDataDir } from "./ui/icon.js";
+import { defaultDataDir } from "./ui/icon.js";
 import { ASSETS } from "./ui/web/assets.generated.js";
 import {
   ATTACH_MAX_BYTES, DEFAULT_ATTACH_TASK, attachmentNote, resolveAttachments, saveAttachment, type Attachment,
@@ -392,19 +392,13 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
     // Prefer PNG when explicitly requested (/icon.png) or when the client
     // accepts image/png (browsers on Windows/macOS handle PNG favicons more
     // reliably than SVG). Fall back to SVG otherwise.
+    // Icons are always served from the embedded assets. Reading them from the
+    // data dir (old "custom icon" flow) is what corrupted the icon before.
     const pngAsset = ASSETS["/icon.png"];
     const svgAsset = ASSETS["/icon.svg"];
-    const usePng = preferPng && pngAsset;
-    const custom = findCustomIcon(dataDir);
-    let type: string, body: Buffer | string;
-    try {
-      if (custom) { type = custom.type; body = fs.readFileSync(custom.file); }
-      else if (usePng) { type = pngAsset.type; body = Buffer.from(pngAsset.body, "base64"); }
-      else { type = svgAsset.type; body = svgAsset.body; }
-    } catch {
-      if (usePng) { type = pngAsset.type; body = Buffer.from(pngAsset.body, "base64"); }
-      else { type = svgAsset.type; body = svgAsset.body; }
-    }
+    const usePng = Boolean(preferPng && pngAsset);
+    const type: string = usePng ? pngAsset.type : svgAsset.type;
+    const body: Buffer | string = usePng ? Buffer.from(pngAsset.body, "base64") : svgAsset.body;
     res.writeHead(200, { "content-type": type, "cache-control": "no-store", "content-security-policy": "sandbox", "x-content-type-options": "nosniff" });
     res.end(head ? undefined : body);
   }
@@ -459,7 +453,9 @@ export async function startServer(opts: UiServerOptions = {}): Promise<UiServer>
       if (!isPost && req.method !== "GET" && req.method !== "HEAD") { res.writeHead(405).end(); return; }
 
       const asset = req.method === "GET" ? ASSETS[url.pathname] : undefined;
-      if (asset && url.pathname !== "/icon.svg") {
+      // /icon.svg and /icon.png must go through serveIcon below: /icon.png is stored
+      // base64-encoded in ASSETS and the generic route would send it undecoded.
+      if (asset && url.pathname !== "/icon.svg" && url.pathname !== "/icon.png") {
         res.writeHead(200, { "content-type": asset.type, "cache-control": "no-store", "content-security-policy": PAGE_CSP, "x-content-type-options": "nosniff" });
         res.end(asset.body);
         return;

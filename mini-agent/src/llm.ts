@@ -47,7 +47,7 @@ export const client: OpenAI = new Proxy({} as OpenAI, {
 
 export type Tool = OpenAI.Chat.Completions.ChatCompletionTool;
 
-export const READ_TOOL_NAMES = ["read_file", "list_files", "search_code", "read_document", "view_image"] as const;
+export const READ_TOOL_NAMES = ["read_file", "list_files", "search_code", "read_document", "view_image", "recall_memory"] as const;
 export const WRITE_TOOL_NAMES = ["write_file", "edit_file", "delete_file"] as const;
 /** 只改内存里的任务状态、不碰磁盘：只读模式也可以用 */
 export const STATE_TOOL_NAMES = ["update_plan", "save_notes"] as const;
@@ -154,6 +154,17 @@ export const TOOLS: Tool[] = [
       parameters: { type: "object", properties: {
         content: { type: "string" },
       }, required: ["content"] } } },
+  { type: "function", function: {
+      name: "recall_memory",
+      description: "按关键词检索跨会话记忆（历史会话沉淀、本项目事实/决策）。记忆不会自动注入上下文，需要时用本工具按需检索。" +
+        "scope=project 查本项目事实与决策（默认）；sessions 查历史会话沉淀；all 两者都查。" +
+        "cross_project=true 时跨项目检索历史会话（默认只查当前项目）。" +
+        "query 是关键词子串匹配（忽略大小写），不是语义搜索——用具体的词（文件名、函数名、报错原文、术语），不要用整句提问。",
+      parameters: { type: "object", properties: {
+        query: { type: "string", description: "关键词（子串匹配，忽略大小写）。用具体的词，不要用整句提问" },
+        scope: { type: "string", enum: ["project", "sessions", "all"], description: "检索范围：project=本项目事实与决策（默认）；sessions=历史会话沉淀；all=两者都查" },
+        cross_project: { type: "boolean", description: "true 时跨项目检索历史会话（默认只查当前项目）" },
+      }, required: ["query"] } } },
   { type: "function", function: {
       name: "read_document",
       description: "读取办公文档/PDF 的文字内容：.docx / .pptx（含备注）/ .xlsx / .pdf。纯文本、代码文件请用 read_file。PDF 可用 start_page/end_page 分页。扫描件（无文字层）读不出文字。",

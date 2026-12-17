@@ -8,7 +8,6 @@ import { startServer, watchWindow, type UiServer, type UiEvent } from "../src/se
 import { buildFileDiff } from "../src/ui/diffview.js";
 import { handle } from "../src/commands.js";
 import { captureConsole } from "../src/ui/capture.js";
-import { findCustomIcon } from "../src/ui/icon.js";
 import { deriveTitle } from "../src/server.js";
 import { say, emitTrace, debugTrace, uiContext } from "../src/trace.js";
 
@@ -525,7 +524,7 @@ test("debug lines (e.g. the fold log) go to the react log file only: timestamped
   } finally { fs.rmSync(data, { recursive: true, force: true }); }
 });
 
-test("app icon: page declares one; built-in svg by default; a user-supplied icon.png wins; favicon.ico is the same image", async () => {
+test("app icon: page declares one; built-in svg/png are always served from embedded assets; junk in the data dir is ignored; favicon.ico is the same png", async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), "ma-web-icon-"));
   try {
     const ui = await startServer({ cwd: tmp, dataDir: data, captureConsole: false });
@@ -540,35 +539,13 @@ test("app icon: page declares one; built-in svg by default; a user-supplied icon
     assert.match(def.body.toString(), /<svg/);
     assert.equal((await request(ui, "GET", "/app-icon", { cookie: null })).status, 403);
 
-    const png = Buffer.from("89504e470d0a1a0a", "hex");
-    fs.writeFileSync(path.join(data, "icon.png"), png);                 // 换图：不用重启，刷新窗口即可
-    const mine = await request(ui, "GET", "/app-icon");
+    const pngMagic = Buffer.from("89504e470d0a1a0a", "hex");
+    fs.writeFileSync(path.join(data, "icon.png"), Buffer.alloc(64, 1)); // 数据目录里放什么都不会被采用
+    const mine = await request(ui, "GET", "/icon.png");
     assert.equal(mine.headers["content-type"], "image/png");
-    assert.deepEqual(mine.body, png);
-    assert.deepEqual((await request(ui, "GET", "/favicon.ico")).body, png);
+    assert.deepEqual(mine.body.subarray(0, 8), pngMagic, "icon.png is the embedded asset, never a data-dir file");
+    assert.deepEqual((await request(ui, "GET", "/favicon.ico")).body.subarray(0, 8), pngMagic);
   } finally { fs.rmSync(data, { recursive: true, force: true }); }
-});
-
-test("findCustomIcon: env var beats the app folder beats the data folder; junk and oversized files are ignored", () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "ma-icon-"));
-  try {
-    const exeDir = path.join(d, "app"), dataDir = path.join(d, "data");
-    fs.mkdirSync(exeDir); fs.mkdirSync(dataDir);
-    const exe = path.join(exeDir, "mini-agent-ui.exe");
-    assert.equal(findCustomIcon(dataDir, {}, exe), null);
-    fs.writeFileSync(path.join(dataDir, "icon.png"), "d");
-    assert.equal(findCustomIcon(dataDir, {}, exe)?.file, path.join(dataDir, "icon.png"));
-    fs.writeFileSync(path.join(exeDir, "icon.ico"), "e");
-    assert.equal(findCustomIcon(dataDir, {}, exe)?.file, path.join(exeDir, "icon.ico"));
-    assert.equal(findCustomIcon(dataDir, {}, path.join(exeDir, "node.exe"))?.file, path.join(dataDir, "icon.png"), "node's own folder is not the app folder");
-    fs.writeFileSync(path.join(d, "mine.svg"), "<svg/>");
-    assert.equal(findCustomIcon(dataDir, { AGENT_UI_ICON: path.join(d, "mine.svg") }, exe)?.type, "image/svg+xml");
-    fs.writeFileSync(path.join(d, "notes.txt"), "x");
-    assert.equal(findCustomIcon(null, { AGENT_UI_ICON: path.join(d, "notes.txt") }, path.join(d, "node.exe")), null, "not an image extension");
-    fs.writeFileSync(path.join(dataDir, "icon.png"), Buffer.alloc(3 * 1024 * 1024));
-    fs.rmSync(path.join(exeDir, "icon.ico"));
-    assert.equal(findCustomIcon(dataDir, {}, exe), null, "oversized");
-  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
 test("deriveTitle: first real task becomes the title; plain commands do not", () => {

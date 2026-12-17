@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { configuredModelNamesWithKey, ensureInitConfig, loadInitConfig, watchInitConfig } from "./init.js";
+import { configuredModelNamesWithKey, ensureInitConfig, getInitConfig, loadInitConfig, watchInitConfig } from "./init.js";
 
 // 首次启动生成 init.json，并加载到内存；之后监听文件变更自动重载。
 // 必须在 MODEL 等常量求值之前完成，否则这些常量会读到空配置。
@@ -205,6 +205,19 @@ export const ASSETS_DIRS = process.env.AGENT_ASSETS_DIR ?? "";
 export const SUMMARY_MAX_TOKENS = Number(process.env.AGENT_SUMMARY_MAX_TOKENS ?? 1200);
 /** 摘要专用模型（可选）：用更快/更便宜的模型做压缩，默认沿用会话模型 */
 export const SUMMARY_MODEL = process.env.AGENT_SUMMARY_MODEL || "";
+/* 短会话滚动提炼（sessions 沉淀，无 compactor 摘要时的路径） */
+/** 增量暂存达到该字符数才触发一次 LLM 精炼（连续小回合合并成一次调用） */
+export const SESSION_DISTILL_MIN_CHARS = Number(process.env.AGENT_SESSION_DISTILL_MIN_CHARS) || 800;
+/** 距上次沉淀超过该毫秒数也触发精炼（慢节奏对话的兜底，否则增量永远攒不够阈值） */
+export const SESSION_DISTILL_WINDOW_MS = Number(process.env.AGENT_SESSION_DISTILL_WINDOW_MS) || 600_000;
+/**
+ * 摘要模型（运行时求值）：init.json 的 summary_model > AGENT_SUMMARY_MODEL > ""（用会话模型）。
+ * init.json 热重载后下一次摘要调用即生效（watchInitConfig 原地替换内存配置），
+ * 所以消费方必须每次经过本函数取值，不能缓存到 const。
+ */
+export function getSummaryModel(): string {
+  return getInitConfig().summary_model || SUMMARY_MODEL;
+}
 /** 历史摘要的并行度：较早的对话切成最多这么多段，同时发出请求 */
 export const SUMMARY_PARALLEL = Math.max(1, Number(process.env.AGENT_SUMMARY_PARALLEL ?? 4));
 /** 每回合结束后在后台预先整理历史（下一回合开始时不再等待）。AGENT_BG_COMPACT=0 关闭 */
@@ -213,13 +226,13 @@ export const BG_COMPACT = process.env.AGENT_BG_COMPACT !== "0";
 export const CHANGE_LEDGER = process.env.AGENT_CHANGE_LEDGER !== "0";
 
 /** 历史里较早的 write_file/edit_file 大参数从这个占比开始提前折叠（占 CONTEXT_CHAR_BUDGET 的比例）：文件已在磁盘上，没必要每步都重发 */
-export const EARLY_FOLD_RATIO = Number(process.env.AGENT_EARLY_FOLD_RATIO ?? 0.4);
+export const EARLY_FOLD_RATIO = Number(process.env.AGENT_EARLY_FOLD_RATIO ?? 0.7);
 /** 任务结束后总是打印耗时统计（默认只在总用时超过 20 秒时打印） */
 export const ALWAYS_STATS = process.env.AGENT_STATS === "1";
 /**
  * messages 总字符预算，超出后折叠较早的工具输出（约 1 token ≈ 3~4 字符）。
  * 每一步都会把整份历史重发一遍，所以这个值 ≈ 单步输入 token 的上限：越小越省 token（默认 120k 字符，约 40k token）。
  */
-export const CONTEXT_CHAR_BUDGET = Number(process.env.AGENT_CONTEXT_CHARS ?? 120_000);
+export const CONTEXT_CHAR_BUDGET = Number(process.env.AGENT_CONTEXT_CHARS ?? 160_000);
 /** 验证命令超时 */
 export const VERIFY_TIMEOUT_MS = Number(process.env.AGENT_VERIFY_TIMEOUT_MS ?? 90_000);

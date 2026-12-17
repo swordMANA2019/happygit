@@ -10,11 +10,15 @@ import { ensureManifest, invalidateManifest } from "./probe.js";
 import { confirmOps } from "./ui/confirm.js";
 import type { ApproveFn } from "./tools/context.js";
 import type { Workspace } from "./workspace.js";
-import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel } from "./config/config.js";
+import { MODEL, BACKEND, INITIAL_MODEL, normalizeCursorModel, getSummaryModel } from "./config/config.js";
 import {
   type Msg, addNote, BackgroundCompactor, saveConversation, loadConversation, clearConversation,
+  isInjectedUser, textOfContent,
 } from "./native/memory.js";
-import { revertedNote } from "./native/ledger.js";
+import { revertedNote, ledgerBlock } from "./native/ledger.js";
+import {
+  appendSignal, classifySignal, loadMemoryBlock, memoryWriter, projectKey,
+} from "./memory-store.js";
 import { watchFold } from "./native/foldlog.js";
 import { buildDiffs, type FileDiff } from "./ui/diffview.js";
 import { JobManager } from "./tools/jobs.js";
@@ -140,21 +144,75 @@ export class Session {
     const c = new AbortController();
     this.controller = c;
     try {
-      // 每个回合开始前：套用后台已做好的历史摘要（没好就等；历史仍然太长则现场压缩）
       if (this.backend === "native") {
+        const m = getSummaryModel() || this.model;   // summary_model（init.json > .env）只在此处接管 compactor
+        // 每个回合开始前：套用后台已做好的历史摘要（没好就等；历史仍然太长则现场压缩）
         await watchFold(this.messages, "回合开始",
-          () => this.compactor.settle(this.messages, this.model, c.signal));
+          () => this.compactor.settle(this.messages, m, c.signal));
+        return await fn(c.signal);
       }
       return await fn(c.signal);
     } finally {
       this.controller = null;
       if (this.backend === "native") {
         // Cursor 后端的对话由 Cursor 保存，mini-agent 的 messages 是空的：不能落盘，否则会覆盖原生后端留下的可恢复对话
-        void saveConversation(this._cwd, this.messages, this.state);   // 落盘，下次启动可 /resume
+        void saveConversation(this._cwd, this.messages, this.state, this.sessionId);   // 落盘，下次启动可 /resume
         // 用户读结果/打字的空档里，后台把较早的历史摘要好（不阻塞、下一回合直接用）
-        this.compactor.schedule(this.messages, this.model);
+        this.compactor.schedule(this.messages, getSummaryModel() || this.model);
       }
+      // 跨会话记忆：三层各自按自己的节奏在后台写入（sessions 每次、facts 攒够就写、profile 长期累积）
+      const inc = this.roundIncrement();
+      memoryWriter.schedule(this.model, this._cwd, this.sessionId, this.lastSummary(), inc.text, inc.files);
     }
+  }
+
+  /**
+   * 取当前历史里的压缩摘要（没有压缩过就返回空）。
+   * 复用 compactor 已经产出的摘要，不再额外调一次模型——sessions 沉淀零成本。
+   *
+   * 注意：压缩摘要是给"模型接着干活"用的交接文档，动辄上万字符，直接当 session 沉淀
+   * 会让 sessions/*.md 无限膨胀。这里只取其中有信息量的行（目标/改动/结论），并限长。
+   */
+  private lastSummary(): string {
+    for (const m of this.messages) {
+      if (m.role !== "user" || typeof m.content !== "string") continue;
+      const hit = /^\[此前对话的摘要[^\]]*\]\n([\s\S]*)$/.exec(m.content);
+      if (!hit) continue;
+      // ledger 的文件改动清单（【改过的文件…】起）是给"本回合继续干活"用的，不是记忆语料：
+      // 混进摘要会让 sessions 层把改动清单当沉淀（此前 7fac/d6b1 两条就是这样被污染的）。
+      const body = hit[1].split("\n【改过的文件（由代码统计，按时间顺序；同一文件以后面的条目为准）】")[0];
+      return condenseSummary(body);
+    }
+    return "";
+  }
+
+  /**
+   * 本回合增量（短会话 sessions 沉淀用）：本回合的 user 输入 + assistant 最终回答。
+   * 回合边界与 planCompaction 一致（系统注入的 user 消息不算真实用户输入）；工具长输出不进增量。
+   * files 用纯代码统计的改动清单（edit/write/delete 工具结果里的事实行），不调模型、不含内容。
+   */
+  private roundIncrement(): { text: string; files: string[] } {
+    const msgs = this.messages;
+    const isRealUser = (i: number) => {
+      const m = msgs[i] as any;
+      if (m.role !== "user" || i === 0) return false;
+      return !isInjectedUser(textOfContent(m.content));
+    };
+    // 最后一条真实 user 消息 = 本回合的起点
+    let start = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) if (isRealUser(i)) { start = i; break; }
+    if (start < 0) return { text: "", files: [] };
+    const userText = textOfContent((msgs[start] as any).content).slice(0, 2000);
+    // 其后最后一条带正文的 assistant 消息 = 本回合最终回答
+    let answer = "";
+    for (let i = msgs.length - 1; i > start; i--) {
+      const m = msgs[i] as any;
+      if (m.role !== "assistant") continue;
+      const t = textOfContent(m.content).trim();
+      if (t) { answer = t.slice(0, 2000); break; }
+    }
+    const text = (userText ? `用户：${userText}\n` : "") + (answer ? `助手：${answer}` : "").trim();
+    return { text, files: ledgerBlock(msgs.slice(start), new Map()).split("\n").filter((l) => l.startsWith("- ")) };
   }
 
   private askUser(signal: AbortSignal): ((q: string) => Promise<string>) | null {
@@ -198,18 +256,30 @@ export class Session {
     return true;
   }
 
-  /** 技能清单（+ 已连接的外部工具说明 + PPT 协作说明）：拼进系统提示 */
+  /** 技能清单（+ 已连接的外部工具说明 + PPT 协作说明 + 跨会话记忆）：拼进系统提示 */
   private async extraContext(withMcp: boolean): Promise<string> {
     let skills = await discoverSkills(this._cwd).catch(() => []);
     // 原生 PowerPoint 可用时，python 版 pptx 技能只会和它抢活：模型会去写生成脚本、产出 .pptx，随后触发验证和黑盒自测。藏起来
     if (this.pptArmed && pptAvailable()) skills = skills.filter((s) => s.name !== "pptx");
-    return [skillsBlock(skills), withMcp ? this.mcp.promptBlock() : "", this.pptArmed && pptAvailable() ? PPT_PROMPT : ""].filter(Boolean).join("\n\n");
+    // 跨会话记忆：全局偏好 + 本项目事实。历史会话不在这里注入（靠 recall_memory 按需检索）
+    const memory = await loadMemoryBlock(this._cwd).catch(() => "");
+    return [skillsBlock(skills), withMcp ? this.mcp.promptBlock() : "", this.pptArmed && pptAvailable() ? PPT_PROMPT : "", memory].filter(Boolean).join("\n\n");
+  }
+
+  /** 记一条行为证据（纯规则判断，不调模型：每回合多一次请求会破坏前缀缓存） */
+  private recordSignal(input: string): void {
+    const kind = classifySignal(input);
+    if (!kind) return;
+    void projectKey(this._cwd)
+      .then((project) => appendSignal({ ts: Date.now(), kind, text: input.trim().slice(0, 200), project }))
+      .catch(() => { /* 记忆是增强，失败不影响主流程 */ });
   }
 
   async context(): Promise<string> { return buildContext(this._cwd, this.model, await this.extraContext(false)); }
 
   /** 只读问答：工具集里没有写工具 */
   ask(input: string): Promise<AgentResult> {
+    this.recordSignal(input);
     if (this.backend === "cursor") return this.run((signal) => this.cursorAsk(input, signal));
     return this.run(async (signal) => {
       const ppt = this.pptFor(input);
@@ -226,6 +296,7 @@ export class Session {
    * 自主执行：模型自己判断是回答、分析还是改代码。改了文件才进入验证/评审闭环；没改就只是一次问答。
    */
   fix(task: string, opts: FixOpts = {}): Promise<FixResult> {
+    this.recordSignal(task);
     if (this.backend === "cursor") return this.run((signal) => this.cursorFix(task, signal));
     return this.run(async (signal) => {
       await this.mcp.ensure(this._cwd, this.askUser(signal));
@@ -260,14 +331,14 @@ export class Session {
     const files = await this.lastWorkspace.rollback();
     this.lastWorkspace = null;
     if (files.length) addNote(this.messages, revertedNote("用户执行了 /undo", files));
-    void saveConversation(this._cwd, this.messages, this.state);
+    void saveConversation(this._cwd, this.messages, this.state, this.sessionId);
     return files;
   }
 
-  /** 恢复上次落盘的对话（同一目录）。返回恢复的消息条数，没有则 0 */
+  /** 恢复上次落盘的对话（同一目录；优先恢复本会话的专属历史）。返回恢复的消息条数，没有则 0 */
   async resume(): Promise<number> {
     if (this.backend === "cursor") return (await this.cursor.restore(this._cwd)) ? 1 : 0;   // 沿用上次的 Cursor agent，对话由 Cursor 保存
-    const saved = await loadConversation(this._cwd);
+    const saved = await loadConversation(this._cwd, this.sessionId);
     if (!saved) return 0;
     this.compactor.cancel();
     this.messages.length = 0;
@@ -406,4 +477,65 @@ export class Session {
     this.cursorBackend?.drop();
     this.cursorPptPrimed = false;
   }
+}
+
+/** session 沉淀的摘要长度上限：压缩摘要动辄上万字符，沉淀只需要能检索到的要点 */
+const SESSION_SUMMARY_CAP = 1200;
+
+/**
+ * 按行裁剪到 cap：超长时保留【每一段】的开头，而不是把尾部整段砍掉。
+ *
+ * 旧实现是 text.slice(0, cap)：多段摘要（【第 1/3 段】【第 2/3 段】【第 3/3 段】）里
+ * 后面的段会被整体丢弃——实测 2f2a30f5e8aba014.md 就只剩 1/3、2/3 两段，第 3 段没了。
+ * 这里改成按段均分预算：每段至少留几行，剩余预算再按顺序分配。
+ */
+function clipBySegment(text: string, cap: number): string {
+  if (text.length <= cap) return text;
+  const lines = text.split("\n");
+  // 按分段标记切块（标记行本身也保留，检索时能看出这是第几段）
+  const blocks: string[][] = [];
+  for (const l of lines) {
+    if (/^【第\s*\d+\s*\/\s*\d+\s*段】$/.test(l.trim()) || blocks.length === 0) blocks.push([l]);
+    else blocks[blocks.length - 1]!.push(l);
+  }
+  const per = Math.max(80, Math.floor(cap / blocks.length));
+  const kept: string[] = [];
+  let used = 0;
+  for (const b of blocks) {
+    let blockLen = 0;
+    for (const l of b) {
+      if (blockLen + l.length + 1 > per || used + l.length + 1 > cap) break;
+      kept.push(l);
+      blockLen += l.length + 1;
+      used += l.length + 1;
+    }
+  }
+  const out = kept.join("\n").trim();
+  return out.length < text.length ? out + "\n…（已截断）" : out;
+}
+
+/**
+ * 把压缩摘要压成适合 session 沉淀的精简版。
+ *
+ * 压缩摘要是给模型"接着干活"的交接文档（含大量文件路径、行号、验证细节），
+ * 直接当 session 沉淀会让 sessions/*.md 每个都上万字符，且每回合重复追加。
+ * 这里只保留有检索价值的行：标题、以及"目标/改动/结论/决策"类条目，并限长。
+ */
+export function condenseSummary(raw: string): string {
+  const lines = raw.split("\n").map((l) => l.trim()).filter(Boolean);
+  const keep: string[] = [];
+  for (const l of lines) {
+    // 分段标记必须保留：clipBySegment 靠它切块，否则多段摘要会被当成一整块截断，
+    // 尾部整段丢失（旧实现就是这样丢掉第 3 段的）。标记本身无信息量，但它是裁剪的锚点。
+    if (/^【第\s*\d+\s*\/\s*\d+\s*段】$/.test(l)) { keep.push(l); continue; }
+    // 标题行保留（去掉 markdown 装饰）
+    if (/^#{1,6}\s/.test(l)) { keep.push(l.replace(/^#{1,6}\s*/, "")); continue; }
+    // 条目行：只保留目标/改动/结论/决策/未完成这类有检索价值的
+    if (/^[-*]\s/.test(l) && /目标|改动|结论|决策|未完成|待|修复|实现|新增|删除|重构|约束|偏好/.test(l)) {
+      keep.push(l);
+    }
+  }
+  const text = keep.join("\n").trim();
+  if (!text) return "";
+  return clipBySegment(text, SESSION_SUMMARY_CAP);
 }

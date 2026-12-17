@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { clientFor } from "../llm.js";
 import {
-  CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, SUMMARY_MODEL, SUMMARY_PARALLEL, BG_COMPACT, CHANGE_LEDGER, extraBodyFor,
+  CONTEXT_CHAR_BUDGET, LLM_TIMEOUT_MS, SUMMARY_MAX_TOKENS, getSummaryModel, SUMMARY_PARALLEL, BG_COMPACT, CHANGE_LEDGER, extraBodyFor,
 } from "../config/config.js";
 import { ledgerBlock } from "./ledger.js";
 import { truncateMiddle, withHeartbeat } from "../util.js";
@@ -33,7 +33,7 @@ const SUMMARIZE_AT = 0.5;
 const KEEP_USER_TURNS = 2;
 
 /** 消息文本：多段内容（带图片）只取文字部分，图片用占位符，避免 base64 进入摘要/大小估算/落盘 */
-function textOfContent(c: unknown): string {
+export function textOfContent(c: unknown): string {
   if (typeof c === "string") return c;
   if (Array.isArray(c)) return c.map((p: any) => (p?.type === "text" ? String(p.text) : "[图片]")).join("\n");
   return c ? JSON.stringify(c) : "";
@@ -118,7 +118,7 @@ const CHUNK_MAX = 30_000;
 type Plan = { cut: number; older: Msg[]; chunks: string[]; ledger: string };
 
 /** 系统注入的 user 消息（不是"用户真正说的话"）：超时/空回复提示、/undo 通知、上次的摘要、图片占位 */
-const isInjectedUser = (t: string) =>
+export const isInjectedUser = (t: string) =>
   t.startsWith("[系统") || t.startsWith("[此前对话的摘要") || t.startsWith("[较早的图片");
 
 /**
@@ -183,21 +183,29 @@ async function summarizeChunk(text: string, idx: number, n: number, model: strin
 
 /** 各段并行摘要后按顺序拼接；任何一段失败就整体放弃（返回 null），由 agent.ts 的字符折叠兜底 */
 async function summarize(plan: Plan, model: string, signal?: AbortSignal): Promise<string | null> {
-  const m = SUMMARY_MODEL || model;
+  const m = model;
   const n = plan.chunks.length;
   try {
     const parts = await Promise.all(plan.chunks.map((c, i) => summarizeChunk(c, i, n, m, signal)));
     if (parts.some((p) => !p)) return null;
     return n === 1 ? parts[0]! : parts.map((p, i) => `【第 ${i + 1}/${n} 段】\n${p}`).join("\n\n");
-  } catch {
+  } catch (e) {
+    console.error(`[memory] 摘要失败（本次回退字符折叠）：`, e instanceof Error ? e.message : e);
     return null;
   }
 }
 
 /** 把摘要写回 messages。快照里的消息必须仍原样在原位置（期间被回滚/清空/重排就放弃），返回是否真的应用了 */
 function applySummary(messages: Msg[], plan: Plan, summary: string): boolean {
-  if (messages.length < plan.cut) return false;
-  for (let i = 0; i < plan.older.length; i++) if (messages[1 + i] !== plan.older[i]) return false;
+  if (messages.length < plan.cut) {
+    console.error(`[memory] 摘要未应用：消息数 ${messages.length} < 切点 ${plan.cut}（期间对话被清空或大幅缩短？）`);
+    return false;
+  }
+  for (let i = 0; i < plan.older.length; i++)
+    if (messages[1 + i] !== plan.older[i]) {
+      console.error(`[memory] 摘要未应用：快照校验失败（第 ${1 + i} 条已被替换，期间对话被 /undo、/resume、/clear 改动过）`);
+      return false;
+    }
   messages.splice(
     1, plan.cut - 1,
     { role: "user", content: `[此前对话的摘要（较早的 ${plan.older.length} 条消息已压缩）]\n${summary}${plan.ledger}` },
@@ -273,24 +281,58 @@ export class BackgroundCompactor {
  * ------------------------------------------------------------------------- */
 
 const FILE = (root: string) => path.join(root, ".agent", "conversation.json");
+/** 每个会话一个历史文件：同一目录里开多个会话不再互相覆盖 */
+const historyFile = (root: string, sessionId: string) =>
+  path.join(root, ".agent", "conversations", `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}.json`);
+
+/** 工具消息落盘时折叠成一行：历史文件是给人翻和 /resume 用的，中间过程信噪比太低 */
+function foldTools(messages: Msg[]): Msg[] {
+  return messages.map((m: any) => {
+    if (m.role === "tool") {
+      const text = typeof m.content === "string" ? m.content : textOfContent(m.content);
+      return { ...m, content: `[工具输出已折叠] ${(text.trim().split("\n")[0] ?? "").slice(0, 160)}` };
+    }
+    if (m.role === "assistant" && Array.isArray(m.content)) return { ...m, content: textOfContent(m.content) };
+    return m;
+  });
+}
 
 /** 对话和任务状态（计划/笔记）一起落盘：它们是同一份"工作记忆" */
-export async function saveConversation(root: string, messages: Msg[], state?: TaskState): Promise<void> {
+export async function saveConversation(
+  root: string, messages: Msg[], state?: TaskState, sessionId = "",
+): Promise<void> {
   try {
     if (messages.length === 0) return;
     await fs.mkdir(path.join(root, ".agent"), { recursive: true });
     // 图片的 base64 不落盘：恢复后改成占位文字
     const slim = messages.map((m) =>
       Array.isArray((m as any).content) ? ({ ...m, content: textOfContent((m as any).content) } as Msg) : m);
-    await fs.writeFile(FILE(root), JSON.stringify({ savedAt: Date.now(), messages: slim, state }));
+    const payload = JSON.stringify({ savedAt: Date.now(), sessionId, messages: foldTools(slim), state });
+    await fs.writeFile(FILE(root), payload);
+    // 会话专属历史：拿到 sessionId 才写；.agent/conversations/<sessionId>.json
+    if (sessionId) {
+      await fs.mkdir(path.join(root, ".agent", "conversations"), { recursive: true });
+      await fs.writeFile(historyFile(root, sessionId), payload);
+    }
   } catch { /* 持久化失败不应影响主流程 */ }
 }
 
-export async function loadConversation(root: string): Promise<{ messages: Msg[]; state?: Partial<TaskState> } | null> {
-  try {
-    const data = JSON.parse(await fs.readFile(FILE(root), "utf-8"));
-    return Array.isArray(data.messages) && data.messages.length ? { messages: data.messages as Msg[], state: data.state } : null;
-  } catch { return null; }
+/** resume 候选：优先会话专属历史，回退 conversation.json（旧数据兼容） */
+export async function loadConversation(
+  root: string, sessionId = "",
+): Promise<{ messages: Msg[]; state?: Partial<TaskState> } | null> {
+  const candidates = sessionId ? [historyFile(root, sessionId), FILE(root)] : [FILE(root)];
+  for (const f of candidates) {
+    try {
+      const data = JSON.parse(await fs.readFile(f, "utf-8"));
+      // 回退到共享 conversation.json 时校验归属：它总是"最后落盘的那个会话"，可能是别的会话的内容，
+      // 不校验会把两段对话混在一起恢复（旧文件没有 sessionId 字段时保持兼容、照旧接受）
+      if (f === FILE(root) && sessionId && data.sessionId && data.sessionId !== sessionId) continue;
+      if (Array.isArray(data.messages) && data.messages.length)
+        return { messages: data.messages as Msg[], state: data.state };
+    } catch { /* 换下一个候选 */ }
+  }
+  return null;
 }
 
 export async function clearConversation(root: string): Promise<void> {

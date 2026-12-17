@@ -3,7 +3,7 @@ import readlineSync from "node:readline";
 import { stdin, stdout } from "node:process";
 import OpenAI from "openai";
 import { MODEL_CATALOG, catalogEntry, type Vendor } from "./model-catalog.js";
-import { getInitConfig, hasAnyApiKey, saveVendorApiKey, configuredModelNamesWithKey } from "./init.js";
+import { getInitConfig, hasAnyApiKey, saveVendorApiKey, configuredModelNamesWithKey, findModel } from "./init.js";
 
 /** 校验 key 的单次请求超时：足够宽容慢网关，又不至于让用户久等 */
 const VALIDATE_TIMEOUT_MS = 30_000;
@@ -59,7 +59,20 @@ export async function auditConfiguredKeys(env: NodeJS.ProcessEnv = process.env):
       );
       return { vendor: v.vendor, ok: !err, error: err };
     });
-  return Promise.all(jobs);
+  const rows = await Promise.all(jobs);
+  // 顶层 summary_model：填了才校验（只为提示；失败不回滚配置——运行时 getter 会自动落到 .env/会话模型）
+  const summaryModel = cfg.summary_model?.trim();
+  if (summaryModel) {
+    const label = `summary_model(${summaryModel})`;
+    const fm = findModel(summaryModel, env);
+    if (!fm?.apiKey?.trim()) {
+      rows.push({ vendor: label, ok: false, error: fm ? "该模型未配置 API Key" : "init.json 与内置目录中都找不到该模型" });
+    } else {
+      const err = await validateVendorKey({ vendor: summaryModel, baseURL: fm.baseURL ?? "", models: [{ name: summaryModel }] }, fm.apiKey, env, summaryModel);
+      rows.push({ vendor: label, ok: !err, error: err });
+    }
+  }
+  return rows;
 }
 
 /**
@@ -169,7 +182,7 @@ export async function trySaveValidated(v: Vendor, key: string, rl: { question(q:
  * 判定规则：401/403 = key 无效；其余 4xx（400/404/429）= 请求已过鉴权、key 有效，判为可用；
  * 网络层失败 / 5xx = 服务不可达，判为失败（不能证明 key 坏）。
  */
-export async function validateVendorKey(v: Vendor, key: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+export async function validateVendorKey(v: Vendor, key: string, env: NodeJS.ProcessEnv, model?: string): Promise<string | undefined> {
   const client = new OpenAI({
     apiKey: key,
     baseURL: v.baseURL,
@@ -178,7 +191,7 @@ export async function validateVendorKey(v: Vendor, key: string, env: NodeJS.Proc
   });
   try {
     await client.chat.completions.create({
-      model: v.models[0].name,
+      model: model || v.models[0].name,
       messages: [{ role: "user", content: "hi" }],
       max_tokens: 1,
       stream: false,

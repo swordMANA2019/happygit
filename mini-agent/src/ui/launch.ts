@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { openExternal } from "./diffview.js";
-import { findCustomIcon, defaultDataDir } from "./icon.js";
+import { defaultDataDir } from "./icon.js";
 import { ASSETS } from "./web/assets.generated.js";
 
 /** 常见的 Chromium 系浏览器：只要有一个，就能用 --app 打开"无地址栏的应用窗口" */
@@ -117,17 +117,11 @@ function buildDesktopExec(): string {
 function ensureLinuxDesktopIntegration(): void {
   if (process.platform !== "linux") return;
   try {
-    // 1. Resolve icon content (custom > built-in from embedded assets)
-    const dataDir = defaultDataDir();
-    fs.mkdirSync(dataDir, { recursive: true });
-    const custom = findCustomIcon(dataDir);
-    let iconSvg: string | undefined;
-    if (custom) {
-      iconSvg = fs.readFileSync(custom.file, "utf-8");
-    } else {
-      const asset = ASSETS["/icon.svg"];
-      if (asset) iconSvg = asset.body;
-    }
+    // 1. Built-in icons from embedded assets only. Never read icons back from
+    //    user dirs: a data-dir copy interpreted as UTF-8 used to corrupt the
+    //    installed SVG (the "gear icon" bug).
+    const svgAsset = ASSETS["/icon.svg"];
+    const iconSvg: string | undefined = svgAsset ? svgAsset.body : undefined;
 
     // 2. Resolve PNG icon (for DEs that don't support SVG icons reliably)
     const pngAsset = ASSETS["/icon.png"];
@@ -146,9 +140,8 @@ function ensureLinuxDesktopIntegration(): void {
         if (iconSvg) fs.writeFileSync(path.join(dir, `${iconName}.svg`), iconSvg, "utf-8");
         if (iconPng) fs.writeFileSync(path.join(dir, `${iconName}.png`), iconPng);
       }
-      // Also keep copies in the data dir for diagnostics
-      if (iconSvg) fs.writeFileSync(path.join(dataDir, "icon.svg"), iconSvg, "utf-8");
-      if (iconPng) fs.writeFileSync(path.join(dataDir, "icon.png"), iconPng);
+      // No diagnostic copies in the data dir: anything named icon.* there used
+      // to be picked up as a "custom icon" on the next launch and re-corrupted.
       iconRef = iconName;
     }
 
@@ -204,6 +197,10 @@ export async function openAppWindow(url: string): Promise<"app" | "browser" | "n
         "--new-window",
         // Linux: set WM_CLASS so the window gets its own taskbar entry & icon (not grouped with Chrome)
         ...(process.platform === "linux" ? ["--class=mini-agent"] : []),
+        // On native Wayland Chrome ignores --class (the window's app_id becomes
+        // "chromium", GNOME shows the generic gear icon). Run via XWayland so
+        // WM_CLASS=mini-agent survives and matches the .desktop entry.
+        ...(process.platform === "linux" ? ["--ozone-platform=x11"] : []),
       ];
       const ok = await new Promise<boolean>((resolve) => {
         const p = spawn(exe, args, { detached: true, stdio: "ignore" });
